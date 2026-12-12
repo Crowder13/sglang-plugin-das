@@ -484,6 +484,7 @@ class DeepEPBuffer:
             state = SimpleNamespace(
                 buffer=None,
                 dispatch_mode=None,
+                rail_only=False,
                 deepep_mode=None,
                 group_size=None,
                 hidden_size=None,
@@ -719,7 +720,28 @@ class DeepEPBuffer:
         if not is_cu12 and use_mnnvl_fabric and supports_use_fabric:
             buffer_kwargs["use_fabric"] = True
 
-        state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        rails = envs.SGLANG_HCU_DEEPEP_DECODE_RAILS.get() if _is_hcu else ""
+        rail_ctx = nullcontext()
+        if rails:
+            from sglang.srt.runtime_context import get_disagg
+            from sglang.srt.utils.common import temp_set_env
+            from hcu_sglang.layers.moe.deepep_rails import decode_rail_env
+
+            if (
+                get_disagg().disaggregation_mode != "decode"
+                or not deepep_mode.enable_low_latency()
+                or state.dispatch_mode == DeepEPDispatchMode.NORMAL
+                or group.size() != 16
+                or not Buffer.is_ll_layered_opt_enabled(group.size())
+                or Buffer.ll_layered_opt_token_nums_threshold() != 0
+            ):
+                raise ValueError("DeepEP decode rails require EP16 layered low latency on every step")
+            rail_ctx = temp_set_env(**decode_rail_env(rails))
+        with rail_ctx:
+            state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        state.rail_only = bool(rails)
+        if rails:
+            logger.info("DeepEP decode rail-only transport initialized with %s", rails)
         state.num_qps_per_rank = num_qps_per_rank
         return state.buffer
 
@@ -781,7 +803,10 @@ class DeepEPBuffer:
 
     @classmethod
     def set_dispatch_mode_as_normal(cls):
-        cls._state().dispatch_mode = DeepEPDispatchMode.NORMAL
+        state = cls._state()
+        if state.rail_only:
+            raise RuntimeError("DeepEP normal dispatch is incompatible with decode-only rails")
+        state.dispatch_mode = DeepEPDispatchMode.NORMAL
 
     @classmethod
     def set_dispatch_mode_as_low_latency(cls):

@@ -8224,3 +8224,11 @@ SGLang 加 adapter 与 Plugin 完成 FLUX.2 Klein 9B FP8 的
 FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker 强制清理
 与 semaphore 退出警告。L0、导览构建和快照检查通过。
 量化多卡与 FSDP 的完整模型加载仍待单独验证。
+
+## EP16 Decode 分层通信
+
+`SGLANG_HCU_DEEPEP_DECODE_RAILS` 默认空。仅供双机各 8 卡、每卡配备独立 RDMA 端口、同序号端口跨机直通的 EP16 DeepEP Decode 使用。要求两端的卡序和网络拓扑一致，所用 DeepEP 与 ROCSHMEM 支持 layered opt、GDA rail-only 和本机 IPC。所有 rank 需配置相同的分层模式，先核对每台机器的物理端口与 GID。容器能看到 ACTIVE 端口不代表跨机可达。
+
+在现有 `DeepEPBuffer.get_deepep_buffer` 创建进程内共享 Buffer 时，指定逗号分隔的 8 个活动端口名称，临时设置 ROCSHMEM 设备范围与同轨连接。库按本机拓扑选卡，列表不是强制的逐 rank 映射。原有控制、权重加载、RCCL 和 Mooncake 接口保持不变。初始化后恢复环境变量，已建的跨机连接随 Buffer 保留。target 与 draft 继续共享一个 Buffer。保留布局切换清理、已有 dispatch 共享专家重叠及 FP8 down-GEMM 的同步保护。
+
+仅允许低延迟模式，AUTO 实际切到 normal 时拒绝执行。不得用于含普通跨轨通信的混合负载。该配置显式覆盖初始化期间的 ROCSHMEM_ALLOWED_IBV_DEVICES，无需全局配置 GDA rail-only。关闭时取消该变量并在双端重启服务，不能热切换。
