@@ -267,14 +267,101 @@ class MiniMaxH3TeaCacheTests(unittest.TestCase):
         original.assert_not_called()
 
         server.num_gpus = 2
-        with self.assertRaisesRegex(ValueError, "requires single-GPU execution"):
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.parallel_state.get_sp_world_size",
+                return_value=1,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.parallel_state.get_tp_world_size",
+                return_value=1,
+            ),
+        ):
             with tea.request_scope(batch, server):
-                self.fail("unexpected distributed layerwise TeaCache scope")
+                state = tea._REQUEST.get()
+                self.assertIsNotNone(state)
+                self.assertIsNone(state.sp_group)
+                self.assertIsNone(state.tp_group)
         server.dit_layerwise_offload = False
         server.is_dit_layerwise_offload_selected = True
-        with self.assertRaisesRegex(ValueError, "requires single-GPU execution"):
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.parallel_state.get_sp_world_size",
+                return_value=1,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.parallel_state.get_tp_world_size",
+                return_value=1,
+            ),
+        ):
             with tea.request_scope(batch, server):
-                self.fail("unexpected distributed layerwise TeaCache scope")
+                self.assertIsNotNone(tea._REQUEST.get())
+
+    def test_distributed_layerwise_probe_prefetches_block_zero_on_each_rank(self):
+        server = SimpleNamespace(
+            num_gpus=4,
+            enable_breakable_cuda_graph=False,
+            enable_torch_compile=False,
+            dit_layerwise_offload=True,
+            is_dit_layerwise_offload_selected=True,
+            use_fsdp_inference=False,
+            minimax_h3_adaln_online=False,
+            minimax_h3_adaln_cache_path=None,
+            attention_backend_config={},
+        )
+        batch = SimpleNamespace(
+            request_id="dist-layerwise",
+            enable_teacache=True,
+            teacache_params=None,
+            extra={MINIMAX_H3_SIGMAS_EXTRA_KEY: {"video": [1.0, 0.5, 0]}},
+        )
+        sp_group = Mock()
+        event = object()
+        manager = Mock(enabled=True, layers_attr_str="blocks", _prefetch_events={0: event})
+        device_module = Mock()
+        model = SimpleNamespace(
+            layerwise_offload_managers=[manager],
+            blocks=[
+                SimpleNamespace(
+                    adaln_proj=lambda _: (torch.zeros(1, 2), torch.ones(1, 2)),
+                    norm1=None,
+                )
+            ],
+            adaln_t_table=None,
+            _resolved_attention_backend=SimpleNamespace(name="FA"),
+        )
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.parallel_state.get_sp_world_size",
+                return_value=4,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.parallel_state.get_sp_group",
+                return_value=sp_group,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.parallel_state.get_tp_world_size",
+                return_value=1,
+            ),
+            tea.request_scope(batch, server),
+            patch.object(torch, "get_device_module", return_value=device_module),
+            patch(
+                "sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_rmsnorm_scale_shift",
+                side_effect=lambda hidden, *args, **kwargs: hidden,
+            ),
+        ):
+            state = tea._REQUEST.get()
+            self.assertIs(state.sp_group, sp_group)
+            self.assertIsNone(state.tp_group)
+            state.set_target_rows(
+                torch.tensor([0, 1, 2, 3]), torch.tensor([4, 5]), slice(6, 8)
+            )
+            state.combined_indices = torch.zeros(0, dtype=torch.long)
+            state.embed = torch.ones(0, 2), torch.ones(1, 2)
+            self.assertTrue(tea.around_begin_step(Mock(), model))
+            manager.prefetch_layer.assert_called_once_with(0, non_blocking=False)
+            device_module.current_stream.return_value.wait_event.assert_called_once_with(event)
+            self.assertEqual(state.completed_steps, [0])
 
 
 if __name__ == "__main__":

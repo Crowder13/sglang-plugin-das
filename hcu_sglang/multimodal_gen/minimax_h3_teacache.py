@@ -200,11 +200,6 @@ def request_scope(batch, server_args):
         or server_args.use_fsdp_inference
     ):
         raise ValueError("MiniMax H3 TeaCache requires eager DiT execution without FSDP")
-    if server_args.num_gpus != 1 and (
-        server_args.dit_layerwise_offload
-        or getattr(server_args, "is_dit_layerwise_offload_selected", False)
-    ):
-        raise ValueError("MiniMax H3 TeaCache with DiT layerwise offload requires single-GPU execution")
     if server_args.minimax_h3_adaln_online or server_args.minimax_h3_adaln_cache_path:
         raise ValueError("MiniMax H3 TeaCache requires resident AdaLN projections")
 

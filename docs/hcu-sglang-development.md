@@ -8353,11 +8353,11 @@ L0 门禁通过。
 
 [插件改动](../hcu_sglang/multimodal_gen/minimax_h3_teacache.py)在现有 TeaCache hook 中用
 DiT 主 block 栈的卸载 manager 换入第 0 层，并等待该层已有的异步拷贝事件。完整步继续由
-现有 block hook 换入其余层，跳步复用残差。新增组合限定为单卡 eager。多卡 TeaCache 的在卡权重路径保留，CUDA Graph、编译、FSDP 和 AdaLN cache 的准入沿用原有约束。
+现有 block hook 换入其余层，跳步复用残差。多卡 eager 与逐层卸载的组合已开放：每个 rank 在探针前换入并等待自己的第 0 层，探针统计仍经 SP 组归约、TP 组广播后统一决策。CUDA Graph、编译、FSDP 和 AdaLN cache 的准入沿用原有约束。
 容器通过 `PYTHONPATH` 从隔离工作树加载变更。
 
-[回归用例](../tests/test_minimax_h3_teacache.py)在旧容器插件的请求入口触发原有拒绝条件。
-隔离工作树的 8 项用例通过。移植后在目标分支运行 11 项 TeaCache 回归，包含 TP、SP 归约和多卡逐层卸载准入，全部通过。Python 3.12 下的 `ci/l0_gate.py` 通过。
+[回归用例](../tests/test_minimax_h3_teacache.py)覆盖单卡探针换入、4 卡 SP 的空 shard、每个 rank 的第 0 层预取和多卡逐层卸载准入。
+目标分支运行 12 项 TeaCache 回归，包含 TP、SP 归约和多卡准入，全部通过。同一镜像内全量 `python3 -m unittest discover -s tests -v` 运行 564 项，OK（16 项跳过）。Python 3.12 下的 `ci/l0_gate.py` 通过。
 
 ```bash
 python3 -m unittest discover -s tests -p test_minimax_h3_teacache.py -v
@@ -8375,4 +8375,18 @@ T2VA 请求为短边 384、4 秒、8 步。跳步回归将阈值设为 10.0、�
 
 以独立优化配置的默认阈值 0.10 和从第 5 步开始跳步复测，完整计算 7 步，跳过第 5 步。服务内耗时 51.85 秒，客户端完成耗时 56 秒，峰值保留显存 60,354 MiB。输出视频和音频均经 ffprobe 验证。日志在 `perf_common/logs/bf16/t2va-smoke.20261213_114527.5lEaIjfA`。
 
-本轮验证范围为单卡 eager BF16 T2VA。FL2VA 生成、多卡、编译和 Graph 路径待单独验证。
+多卡复测：在 `scnet_a12r2n20` 的 `lyl_sglang_0522_bf16_teacache` 容器中，把工作树的
+`minimax_h3_teacache.py` 直接装入 site-packages，以 `ulysses4`
+（TP1/SP4/Ulysses4、36/50 常驻、预取 2）跑 T2VA 11 步预热和 49 步正式请求。
+正式请求服务端 76.319 秒、去噪 65.176 秒、VAE 解码 10.534 秒、客户端 81 秒；
+TeaCache 全算 16 步、跳过 33 步，跳步集合与单卡一致；mp4 音视频解码通过，
+峰值显存 63,070–63,654 MiB，主机 `MemAvailable` 最低 78.2 GiB，`summary.md` 验收 PASS。
+运行中出现一次 device 2 的分配器 OOM 告警（空闲 413 MiB，申请 1.29 GiB），请求继续完成。
+轮次退出码 1 仅因收尾 `docker restart` 超时
+（`tried to kill container, but did not receive an exit event`），容器随后以 Exited(137)
+停止，显存和主机内存均已释放。产物在
+`bf16_sglang0522_release_teacache/runs/20261213_164324-t2va-ulysses4-teacache/`。
+
+本轮验证范围为单卡和 4 卡 SP 的 eager BF16 T2VA。8 卡 TP=1/SP=8 仍受每个 rank
+约 62.6 GB 主机权重副本限制，TP>1 的 NaN 是独立问题；FL2VA 生成、编译和 Graph
+路径待单独验证。
