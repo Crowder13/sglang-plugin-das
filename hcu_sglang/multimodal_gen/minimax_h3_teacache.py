@@ -197,10 +197,14 @@ def request_scope(batch, server_args):
     if (
         server_args.enable_breakable_cuda_graph
         or server_args.enable_torch_compile
-        or server_args.dit_layerwise_offload
         or server_args.use_fsdp_inference
     ):
-        raise ValueError("MiniMax H3 TeaCache requires eager DiT execution with resident blocks")
+        raise ValueError("MiniMax H3 TeaCache requires eager DiT execution without FSDP")
+    if server_args.num_gpus != 1 and (
+        server_args.dit_layerwise_offload
+        or getattr(server_args, "is_dit_layerwise_offload_selected", False)
+    ):
+        raise ValueError("MiniMax H3 TeaCache with DiT layerwise offload requires single-GPU execution")
     if server_args.minimax_h3_adaln_online or server_args.minimax_h3_adaln_cache_path:
         raise ValueError("MiniMax H3 TeaCache requires resident AdaLN projections")
 
@@ -284,6 +288,13 @@ def around_begin_step(original, model):
 
     hidden, t_emb = state.embed
     state.embed = None
+    for manager in getattr(model, "layerwise_offload_managers", None) or ():
+        if manager.enabled and manager.layers_attr_str == "blocks":
+            manager.prefetch_layer(0, non_blocking=False)
+            event = manager._prefetch_events.get(0)
+            if event is not None:
+                torch.get_device_module().current_stream().wait_event(event)
+            break
     block = model.blocks[0]
     adaln_input = t_emb
     if model.adaln_t_table is None:

@@ -215,5 +215,67 @@ class MiniMaxH3TeaCacheTests(unittest.TestCase):
             self.assertIsNone(tea._REQUEST.get())
 
 
+    def test_layerwise_probe_waits_for_block_zero_before_reading_weights(self):
+        server = SimpleNamespace(
+            num_gpus=1,
+            enable_breakable_cuda_graph=False,
+            enable_torch_compile=False,
+            dit_layerwise_offload=True,
+            use_fsdp_inference=False,
+            minimax_h3_adaln_online=False,
+            minimax_h3_adaln_cache_path=None,
+            attention_backend_config={},
+        )
+        batch = SimpleNamespace(
+            request_id="layerwise",
+            enable_teacache=True,
+            teacache_params=None,
+            extra={MINIMAX_H3_SIGMAS_EXTRA_KEY: {"video": [1.0, 0.5, 0]}},
+        )
+        event = object()
+        manager = Mock(enabled=True, layers_attr_str="blocks", _prefetch_events={0: event})
+        refiner = Mock(enabled=True, layers_attr_str="token_refiner.blocks")
+        device_module = Mock()
+
+        def read_adaln(_):
+            manager.prefetch_layer.assert_called_once_with(0, non_blocking=False)
+            device_module.current_stream.return_value.wait_event.assert_called_once_with(event)
+            return torch.zeros(1, 2), torch.ones(1, 2)
+
+        model = SimpleNamespace(
+            layerwise_offload_managers=[refiner, manager],
+            blocks=[SimpleNamespace(adaln_proj=read_adaln, norm1=None)],
+            adaln_t_table=None,
+            _resolved_attention_backend=SimpleNamespace(name="FA"),
+        )
+        original = Mock()
+        with (
+            tea.request_scope(batch, server),
+            patch.object(torch, "get_device_module", return_value=device_module),
+            patch(
+                "sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_rmsnorm_scale_shift",
+                side_effect=lambda hidden, *args, **kwargs: hidden,
+            ),
+        ):
+            state = tea._REQUEST.get()
+            state.set_target_rows(torch.tensor([0]), torch.tensor([1]))
+            state.combined_indices = torch.zeros(2, dtype=torch.long)
+            state.embed = torch.ones(2, 2), torch.ones(1, 2)
+            self.assertTrue(tea.around_begin_step(original, model))
+            self.assertEqual(state.completed_steps, [0])
+        refiner.prefetch_layer.assert_not_called()
+        original.assert_not_called()
+
+        server.num_gpus = 2
+        with self.assertRaisesRegex(ValueError, "requires single-GPU execution"):
+            with tea.request_scope(batch, server):
+                self.fail("unexpected distributed layerwise TeaCache scope")
+        server.dit_layerwise_offload = False
+        server.is_dit_layerwise_offload_selected = True
+        with self.assertRaisesRegex(ValueError, "requires single-GPU execution"):
+            with tea.request_scope(batch, server):
+                self.fail("unexpected distributed layerwise TeaCache scope")
+
+
 if __name__ == "__main__":
     unittest.main()

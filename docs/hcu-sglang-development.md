@@ -6,6 +6,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
 - [2026-12-07 EPD Encoder 异常响应](#2026-12-07-epd-encoder-异常响应)
@@ -8342,3 +8343,36 @@ L0 门禁通过。
 完整执行。三个生成文件均通过视频和音频解码。该轮包含冷启动 JIT，
 本次结果用于功能验证。TP、多卡 Ring、49 步、其他生成场景及画质未做
 模型层面验证。
+
+## 2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载
+
+补丁合入分支的基线为 Plugin `1262cb0`。单卡实机验证使用基于 `278fcc7` 的工作树和节点 `scnet_a12r2n20` 的 SGLang 0.5.22 容器
+`lyl_sglang_0522_release_teacache`。Sana RTX5090 的 TeaCache 在 DiT block 循环前读取第 0 层
+的 AdaLN 和 RMSNorm。HCU 插件采用同样的探针权重，且其调用位于 block 的前向 hook 之外。
+逐层卸载会用占位张量替换尚未换入的参数，因此探针需要在读取之前单独确保第 0 层就绪。
+
+[插件改动](../hcu_sglang/multimodal_gen/minimax_h3_teacache.py)在现有 TeaCache hook 中用
+DiT 主 block 栈的卸载 manager 换入第 0 层，并等待该层已有的异步拷贝事件。完整步继续由
+现有 block hook 换入其余层，跳步复用残差。新增组合限定为单卡 eager。多卡 TeaCache 的在卡权重路径保留，CUDA Graph、编译、FSDP 和 AdaLN cache 的准入沿用原有约束。
+容器通过 `PYTHONPATH` 从隔离工作树加载变更。
+
+[回归用例](../tests/test_minimax_h3_teacache.py)在旧容器插件的请求入口触发原有拒绝条件。
+隔离工作树的 8 项用例通过。移植后在目标分支运行 11 项 TeaCache 回归，包含 TP、SP 归约和多卡逐层卸载准入，全部通过。Python 3.12 下的 `ci/l0_gate.py` 通过。
+
+```bash
+python3 -m unittest discover -s tests -p test_minimax_h3_teacache.py -v
+```
+
+服务验证使用 `perf_common/start_bf16_server.sh mini bf16.release.0522.teacache.opt t2va`，
+单卡配置为 DiT 36 层常驻、2 层预取、原生 BF16 权重和 Sol-Attn。启动脚本通过临时索引引用
+原始分片，并按 Diffusers 配置补入 SGLang 需要的 `rope.inv_freq` 缓冲区。缓冲区 16 个
+FP32 数值与同版 FL2VA checkpoint 逐位相同。
+
+T2VA 请求为短边 384、4 秒、8 步。跳步回归将阈值设为 10.0、开始跳步设为第 2 步。
+输出是 672×384 的音视频，日志记录 3 个完整步、5 个跳步，PyTorch 进程峰值保留显存
+60,354 MiB。采样覆盖音视频解码阶段，设备显存最高读数为 8,374 MiB。测试日志在
+`perf_common/logs/bf16/t2va-smoke.20261213_114101.SuWAlkz8`。
+
+以独立优化配置的默认阈值 0.10 和从第 5 步开始跳步复测，完整计算 7 步，跳过第 5 步。服务内耗时 51.85 秒，客户端完成耗时 56 秒，峰值保留显存 60,354 MiB。输出视频和音频均经 ffprobe 验证。日志在 `perf_common/logs/bf16/t2va-smoke.20261213_114527.5lEaIjfA`。
+
+本轮验证范围为单卡 eager BF16 T2VA。FL2VA 生成、多卡、编译和 Graph 路径待单独验证。
