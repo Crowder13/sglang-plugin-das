@@ -111,7 +111,7 @@ adapter-das `docs/governance.md` 的同名一节是姊妹仓视角，两处同�
 
 | 分支 | 收什么 | 合入门 | 出包 |
 |---|---|---|---|
-| `main` | 唯一开发入口：优化点、新模型、对新上游 tag 的适配 | 每笔 MR：L0、组织门禁、1 个批准；合入后由夜间回归兜底 | 不出包 |
+| `main` | 唯一开发入口：优化点、新模型、对新上游 tag 的适配 | 每笔 MR：L0、组织门禁、1 个批准；合入后由夜间回归兜底 | nightly wheel，`<sglang>.dev0` 开发版本 |
 | `release/sglang_v<tag>` | 对上游 `<tag>` 的名义支持；拉出后只收 bug 修复和不改产品行为的改动 | 现阶段同 main；CoverageModel 引擎接入后加 coverage 门，L1 改为线上的夜间回归 | nightly wheel，包 `version` 与 sglang 版本对齐 |
 | `proj/<项目>` | 项目分支，一部分在同事的私有仓 | 项目自定 | 按需 |
 
