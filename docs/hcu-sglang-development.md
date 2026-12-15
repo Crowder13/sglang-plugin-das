@@ -6,7 +6,9 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
+- [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
 - [2026-12-07 EPD Encoder 异常响应](#2026-12-07-epd-encoder-异常响应)
 - [2026-12-06 DSV4.1 Prefill SWA checkpoint](#2026-12-06-dsv41-prefill-swa-checkpoint)
 - [2026-12-02：核实并复用 LightOp 基线，DeepEP copy5 源码追溯](#2026-12-02-核实并复用-lightop-基线deepep-copy5-源码追溯)
@@ -8289,3 +8291,102 @@ target 使用 416 个物理专家和 top-6。draft 在 EPLB 后将 128 或 160 �
 - ?? HCU PD Prefill ?????? PP1 ??? none?DeepEP ? MegaMoE?? CP ??????? round-robin ???Mooncake worker ??????? DSA ?? state ????? aux ??????? `conclude_failure` ?? Decode?KV?state ? aux ????????????????Decode ?????? masked ? contiguous HIPC ???
 - Windows/Python 3.12 ? L0 ????? 1104 ? Python ??? 8 ? Skill????? SGLang 0.5.22 ??? EPD CPU ?? 20/20 ???????????????? Mooncake ?? CPU ?? 4/4 ???Bash ?????? HIPC ???? dry-run ???Decode ?????? 12 ???????? `compressed_tensors` ???????????????
 - ??? Git ???????????`--check` ???? Chromium ??????????????????? 390 ??????????????????HCU ????? adapter ?????Graph ???? Mooncake/RDMA ??????
+## SGLang 0.5.22 MiniMax-H3 TeaCache 回移
+
+在 `release/sglang_v0.5.22` 的 MiniMax-H3 INT8 和 Spectrum 支持之上，
+回移 Plugin 提交 `a772f88f97ddd4cc17085f3f301e53c47d685c02` 的 TeaCache
+实现和 `0209f04975ac0bba3e4487e1e7968b79d2eb5ac8` 的默认参数。
+通过 release 的 diffusion registry 注册 MiniMax-H3 的采样校验及 DiT Hook。
+请求状态随去噪调用建立和释放，release 原有的 VAE 与去噪缓冲区清理路径继续生效。
+
+TeaCache 默认关闭。视频请求以 `enable_teacache=true` 开启，可以通过
+`teacache_params` 逐项覆盖参数。默认阈值为 `0.10`，`start_skipping=5`，
+`end_skipping=-1`，系数为 `[1.0, 0.0]`，即开头 5 步和末尾 1 步完整计算。
+数值来自 Sana 提交 `b4f23614124de8333141ca08ecf847b81db8dd5b` 中
+`models/minimax_h3/RTX5090/README.md` 及其引用的
+`config/minimax_h3/rtx5090_fullopt.toml`。实际步数取当前请求的 sigma schedule。
+Sol-Attn 首个稀疏步也完整计算。阈值为 0 时按全算路径执行。
+
+首层 AdaLN 调制后分别采样视频与音频目标 token，取较大的相对 L1 变化累积到
+阈值判断中。命中缓存时复用上一个完整步的目标残差，保留本步的输出头和
+音视频调度。功能限于原生 MiniMax-H3 基础采样器、单卡 eager、常驻 DiT blocks
+和 AdaLN，接受 Sol-Attn、FA、AITER 和 Torch SDPA。开启 TeaCache 代表接受近似
+计算，`quality=lossless` 选择底层算子配置。开启时关闭 Spectrum、Cache-DiT
+和 rollout。
+
+当前变更包含默认窗口、请求参数、残差复用、异常清理和 release 注册表的测试。
+原功能分支已有单卡 INT8 T2VA 普通及压缩权重的 4 步冒烟记录。此次回移先做静态
+检查，容器内验证及默认参数的 49 步生成、画质和性能待验证。
+
+## 2026-12-12 MiniMax-H3 多卡 TeaCache
+
+在 `feat/minimax-h3-teacache-0522` 的 `43f0760` 上接入 SGLang 0.5.22
+MiniMax-H3 的多卡 DiT。继续通过视频请求的 `enable_teacache=true` 显式开启。
+单卡沿用原来的采样、阈值和残差路径。常驻 eager DiT、常驻 AdaLN、基础
+MiniMax-H3 采样器及缓存互斥条件继续适用。
+
+SP 以 denoise branch 的 `local_row_slice` 将全局视频和音频抽样点映射到本
+rank。每个候选步对两种模态的绝对差和前一步绝对值求和，经 SP 组汇总后
+用全局样本数归一化，再取两种模态中较大的相对 L1。没有本地样本的 rank
+以零计入汇总。TP 组通过广播统一相对 L1，所有参与 rank 据此执行同一批
+完整计算步。各 rank 只保存和恢复本地目标行的残差，输出头和调度仍由
+SGLang 执行。Sol-Attn 首个稀疏步仍完整计算。
+
+本次增加的测试覆盖全局抽样点分片、本地目标行恢复、空 shard 的 SP 汇总
+以及 TP 跳步决定同步。容器内 TeaCache 单元测试 10 项通过，代码及文档
+L0 门禁通过。
+
+在 gfx936 四卡、TP1/SP4/Ulysses4/Ring1、Sol-Attn、INT8 AdaLN 压缩
+权重上，T2VA 768 短边、5 秒、13 步请求通过。关闭缓存执行 13 步，
+默认参数跳过 3 步（索引 5、7、9），阈值 100、起点 1 的冒烟参数跳过
+10 步。两个开启用例的四个 rank 跳步记录一致，首个稀疏步与最后一步都
+完整执行。三个生成文件均通过视频和音频解码。该轮包含冷启动 JIT，
+本次结果用于功能验证。TP、多卡 Ring、49 步、其他生成场景及画质未做
+模型层面验证。
+
+## 2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载
+
+补丁合入分支的基线为 Plugin `1262cb0`。单卡实机验证使用基于 `278fcc7` 的工作树和节点 `scnet_a12r2n20` 的 SGLang 0.5.22 容器
+`lyl_sglang_0522_release_teacache`。Sana RTX5090 的 TeaCache 在 DiT block 循环前读取第 0 层
+的 AdaLN 和 RMSNorm。HCU 插件采用同样的探针权重，且其调用位于 block 的前向 hook 之外。
+逐层卸载会用占位张量替换尚未换入的参数，因此探针需要在读取之前单独确保第 0 层就绪。
+
+[插件改动](../hcu_sglang/multimodal_gen/minimax_h3_teacache.py)在现有 TeaCache hook 中用
+DiT 主 block 栈的卸载 manager 换入第 0 层，并等待该层已有的异步拷贝事件。完整步继续由
+现有 block hook 换入其余层，跳步复用残差。多卡 eager 与逐层卸载的组合已开放：每个 rank 在探针前换入并等待自己的第 0 层，探针统计仍经 SP 组归约、TP 组广播后统一决策。CUDA Graph、编译、FSDP 和 AdaLN cache 的准入沿用原有约束。
+容器通过 `PYTHONPATH` 从隔离工作树加载变更。
+
+[回归用例](../tests/test_minimax_h3_teacache.py)覆盖单卡探针换入、4 卡 SP 的空 shard、每个 rank 的第 0 层预取和多卡逐层卸载准入。
+目标分支运行 12 项 TeaCache 回归，包含 TP、SP 归约和多卡准入，全部通过。同一镜像内全量 `python3 -m unittest discover -s tests -v` 运行 564 项，OK（16 项跳过）。Python 3.12 下的 `ci/l0_gate.py` 通过。
+
+```bash
+python3 -m unittest discover -s tests -p test_minimax_h3_teacache.py -v
+```
+
+服务验证使用 `perf_common/start_bf16_server.sh mini bf16.release.0522.teacache.opt t2va`，
+单卡配置为 DiT 36 层常驻、2 层预取、原生 BF16 权重和 Sol-Attn。启动脚本通过临时索引引用
+原始分片，并按 Diffusers 配置补入 SGLang 需要的 `rope.inv_freq` 缓冲区。缓冲区 16 个
+FP32 数值与同版 FL2VA checkpoint 逐位相同。
+
+T2VA 请求为短边 384、4 秒、8 步。跳步回归将阈值设为 10.0、开始跳步设为第 2 步。
+输出是 672×384 的音视频，日志记录 3 个完整步、5 个跳步，PyTorch 进程峰值保留显存
+60,354 MiB。采样覆盖音视频解码阶段，设备显存最高读数为 8,374 MiB。测试日志在
+`perf_common/logs/bf16/t2va-smoke.20261213_114101.SuWAlkz8`。
+
+以独立优化配置的默认阈值 0.10 和从第 5 步开始跳步复测，完整计算 7 步，跳过第 5 步。服务内耗时 51.85 秒，客户端完成耗时 56 秒，峰值保留显存 60,354 MiB。输出视频和音频均经 ffprobe 验证。日志在 `perf_common/logs/bf16/t2va-smoke.20261213_114527.5lEaIjfA`。
+
+多卡复测：在 `scnet_a12r2n20` 的 `lyl_sglang_0522_bf16_teacache` 容器中，把工作树的
+`minimax_h3_teacache.py` 直接装入 site-packages，以 `ulysses4`
+（TP1/SP4/Ulysses4、36/50 常驻、预取 2）跑 T2VA 11 步预热和 49 步正式请求。
+正式请求服务端 76.319 秒、去噪 65.176 秒、VAE 解码 10.534 秒、客户端 81 秒；
+TeaCache 全算 16 步、跳过 33 步，跳步集合与单卡一致；mp4 音视频解码通过，
+峰值显存 63,070–63,654 MiB，主机 `MemAvailable` 最低 78.2 GiB，`summary.md` 验收 PASS。
+运行中出现一次 device 2 的分配器 OOM 告警（空闲 413 MiB，申请 1.29 GiB），请求继续完成。
+轮次退出码 1 仅因收尾 `docker restart` 超时
+（`tried to kill container, but did not receive an exit event`），容器随后以 Exited(137)
+停止，显存和主机内存均已释放。产物在
+`bf16_sglang0522_release_teacache/runs/20261213_164324-t2va-ulysses4-teacache/`。
+
+本轮验证范围为单卡和 4 卡 SP 的 eager BF16 T2VA。8 卡 TP=1/SP=8 仍受每个 rank
+约 62.6 GB 主机权重副本限制，TP>1 的 NaN 是独立问题；FL2VA 生成、编译和 Graph
+路径待单独验证。
