@@ -21,8 +21,8 @@
 4. **拉线**：从 main 的头拉出 `release/sglang_v<tag>`，同笔提交线卡
    `ci/line_card.json`，`pyproject.toml` 的 sglang 依赖钉改为目标版本，包 `version`
    也改为目标版本（如 `1.0.0`）。adapter-das 同一时点从它的 main 拉同名线。
-5. **main 切环境**：main 的依赖钉和线卡改为目标版本，包 `version` 改为
-   `<目标版本>.dev0`；之后 main 只追最新的正式 tag。
+5. **main 切环境**：main 的依赖钉、线卡和包 `version` 改为目标版本（当前官方最新
+   sglang 版本）；之后 main 只追最新的正式 tag。
 
 ## 线卡
 
