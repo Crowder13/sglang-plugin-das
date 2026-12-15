@@ -37,10 +37,24 @@ if [ -f "$ROOT/ci/line_card.json" ]; then
         echo "build.sh: ci/line_card.json names sglang '$CARD_PIN' but pyproject.toml pins 'sglang==$SGLANG_PIN'" >&2
         exit 1
     fi
-    if [ "$VERSION_BASE" != "$SGLANG_PIN" ]; then
-        echo "build.sh: line version '$VERSION_BASE' must equal sglang '$SGLANG_PIN'" >&2
-        exit 1
-    fi
+    CARD_KIND="$(sed -n 's/^.*"kind": *"\([^"]*\)".*$/\1/p' "$ROOT/ci/line_card.json" | head -1)"
+    case "$CARD_KIND" in
+        release)
+            if [ "$VERSION_BASE" != "$SGLANG_PIN" ]; then
+                echo "build.sh: release line version '$VERSION_BASE' must equal sglang '$SGLANG_PIN'" >&2
+                exit 1
+            fi
+            ;;
+        development)
+            case "$VERSION_BASE" in
+                "$SGLANG_PIN"|"$SGLANG_PIN".dev*) ;;
+                *)
+                    echo "build.sh: development version '$VERSION_BASE' must match sglang '$SGLANG_PIN' (or '<version>.dev*')" >&2
+                    exit 1
+                    ;;
+            esac
+            ;;
+    esac
 fi
 
 PY="${PYTHON:-}"
