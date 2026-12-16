@@ -64,6 +64,11 @@
 - [2026-12-01：MiniMax H3 HTTP Spectrum 采样参数](#2026-12-01-minimax-h3-http-spectrum-采样参数)
 - [2026-12-01：SGLang v0.5.23 的 DSA 缓存导入兼容](#2026-12-01-sglang-v0523-的-dsa-缓存导入兼容)
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
+- [2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入](#2026-12-05-qwen4-bf16-dpep-的-moe-c-接入)
+- [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
+- [2026-12-09 PD prefill 传输轮询与 bootstrap 微合批](#2026-12-09-pd-prefill-传输轮询与-bootstrap-微合批)
+- [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
+- [2026-12-10 PD prefill deferred-replay 官方宿主兼容](#2026-12-10-pd-prefill-deferred-replay-官方宿主兼容)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6438,3 +6443,223 @@ rank 0 发送」，aux 没有同等处理。插件新增 AROUND hook，在 `send
 开关 `SGLANG_HCU_PD_AUX_SINGLE_SENDER` 缺省为 `0`，需显式开启。5 项单测与 L0 门禁
 通过；真实服务的写者计数、精度与性能复验未执行，见
 [验证记录](pd-aux-single-sender-validation-20261208.md)。
+
+## 2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入
+
+标准 MoE dispatcher 向 AITER 保留全局 top-k 专家 ID。W16A16
+MoE-C 使用本地专家数选型，加载时按 MoE-C 布局打包本地权重，执行时
+传入全局专家数及 dispatcher 的专家映射。运行依赖 AITER 分支
+`fix/qwen4-w16a16-dpep@0118697` 的 gfx936 EP2 和 EP4 配置。
+
+基于 `86248fa`，在 bw46、DTK 26.10、镜像 `6d002051af81` 上使用
+SGLang 0.5.22 和 adapter `566b35` 验证。DP2EP2 和 DP4EP4 通过
+服务健康检查和 EAGLE CUDA Graph 捕获。所有 rank 记录到 MoE-C 和
+FA prefill 选点。Triton MoE 的 DP2EP2 对照也记录到 FA prefill 选点。
+两种 AITER 布局文本 smoke 均为 10/10。AITER 算子对拍 4 项，
+插件专项测试 4 项，L0 通过。全量 unittest 的 MiniMax H3 USP
+用例仍遇到镜像中的 `current_platform` 导入错误。
+
+## 2026-12-09 PD prefill 传输轮询与 bootstrap 微合批
+
+自 `release/sglang_v0.5.22` 的 `d859b4b` 挑入。原线上这一段与另一段说明一起追加在「DeepSeek V4.1 CP request window 的 sparse prefill」一节末尾；另一段描述的是 `2b0d736`（request window 异步历史准备），该提交未挑入 main，没有带过来。
+
+真实 PD 的 HCU Mooncake overlap prefill 在 PP1、attention DP1、全 TP 组做 CP 时，利用等待上一个 batch 结果复制的时间推进已有传输的完成检查。scheduler 保留原 CP/TP 共识、错误处理、KV 释放与响应次序；结果已就绪、采样未提交和队列为空时回到原处理流程。
+
+## 2026-12-07 MiniMax-M3 分批迁入：01-compat
+
+保留实际调用参数和 HCU IDLE 返回；RMS/Gemma 同时覆盖 CUDA 语义入口；CP1 不进入 CP 分支。保留上游 Qwen norm 融合及已有 TopK padding 实现。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/submission-base-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 30 tests in 8.366s; FAILED (failures=1, errors=1, skipped=1)`。两项为纯上游同环境可复现的 PD capture 测试 group 夹具与 routing fused-gate 失败，原日志保留；未声明全绿。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+### 2026-12-08 首批 fork 分支整理与复验
+
+本轮从上游 `60a48eaa07ad2221935c2444a63c7659bc8873bf` 重新整理 `01-compat`；
+保留该基点新增的 Qwen 修改。本批运行时增量与原 `e98cb48be45a7a40defff04e851419e1f0c111d0`
+一致；另外补入 routing CPU 测试的显式开关夹具和三个禁用分支断言，不改变运行时。
+组合固定 adapter `e22e88fa2bf534e59dd8b48df66710da50e66e29`，
+official `baa9befa381511cd4d56f83980951e5a45fffc6d`。
+
+nmz26 既有 Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 环境，实际源码来源检查通过；
+metadata 配置与已构建版本逐字节核对一致，仅在任务目录使用其 dist-info，未更换全局安装。
+本次结果：
+
+- L0 通过；official plugin loader 实际应用 818/818 个 Hook，跳过 0。
+- 四个定向模块原样运行 30 项，29 项通过，1 项 PD capture 夹具错误。
+  按本轮非 PD 范围显式排除 `test_pd_capture_layer_disagreement_uses_the_actual_cp_group`
+  后，29 项全部通过；首次失败日志保留。
+- 完整 unittest 运行 402 项，14 skipped、1 error。错误为
+  `test_release_after_return_and_exception`，在 official 多模态平台模块导入
+  `current_platform` 时失败。
+- 对两个失败在上述干净上游 plugin 基点定向复验，均以相同原因失败：PD 测试用
+  未初始化的通信组对象查询 backend；多模态测试在导入阶段失败。此结果只说明
+  两项现象不由本批新增，未将其笼统归为上游缺陷，也未修改或静默跳过门禁。
+
+本轮仅保存个人 fork 首批候选，没有创建上游 PR。完整 unittest 和 adapter 全量门禁
+仍有失败；没有为此首批分支重跑 MiniMax-M3 整模、性能或精度，不复用后续批次组合的结果。
+
+### 2026-12-09 首批迁入最新 release 基点
+
+本轮基点为 plugin `e0847c1f15b09ddfd68981bb21044ee4a7657c7c`，测试源码提交为
+`5770e54f117cb2e0aac8d6f9621577b477f6a16d`。组合 adapter 测试源码为
+`9b6d1a72a706d03c07be58709c9cf644aca593d8`，其 release 基点为
+`060260abc6b0cdc94615f394207050a753ec70dc`；official 仍固定为
+`baa9befa381511cd4d56f83980951e5a45fffc6d`。这些是个人分支的验证坐标，
+不代表前置能力已合入上游。
+
+首批运行时代码和定向测试与 12 月 8 日分支逐字节一致。迁入冲突仅涉及
+Hook 合同的排序；保留最新上游新增的三个目标，未修改其源码 SHA 或扩大本批能力。
+nmz26 既有容器、Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 下，显式绑定
+本轮源码和已核对 pyproject 的任务目录 dist-info，未改全局安装：
+
+- L0 通过；实际 official plugin loader 应用 821/821 个 Hook，0 skipped。
+- 四个定向模块原样运行 30 项，29 项通过、1 项 PD capture 夹具错误。
+  按既定非 PD 范围显式排除该项后，29 项全部通过；原始失败日志保留。
+- 完整 unittest 为 404 项，14 skipped、1 error，仍为
+  `test_release_after_return_and_exception` 导入 official `current_platform` 失败。
+- 两个错误在上述干净最新 plugin 基点同环境定向复现：多模态导入失败与
+  未初始化通信组对象查询 backend。没有修改 PD 实现，也没有把排除后的通过
+  写成完整门禁通过。
+
+对应命令和日志为本轮 `checks.json`、`plugin-cpu.log`、`plugin-unit.log`、
+`plugin-hooks.log`、`plugin-cpu-nonpd.log` 和 `plugin-baseline-failures.log`。
+本轮仅准备并保存个人 fork 首批候选；未创建上游 PR，未验证首批整模生成、
+精度或性能，adapter 全量检查单独记录，不外推为组合完整验收。
+
+### 2026-12-09 PR #231 同步 release
+
+将 `release/sglang_v0.5.22` 的 `4fecdc99a541e2bbc84835723641c626b89ab22a`
+合入首批兼容分支。目标合同完整保留该上游的 889 条 Hook 目标及来源元数据，
+移除本批对原有清单的纯排序差异；本批 5 个运行时文件和 4 个定向测试文件
+与同步前 `c79f23776545cf2216f4f7e495b2a76712bf3176` 逐字节一致。
+指定容器内 L0、6 项离线 Hook 清单回归及相对新上游的差异检查通过。
+本次 GPU 被既有服务占用，未复跑完整 unittest、设备 Graph、整模精度或性能；
+此前完整门禁中的失败记录保留，本次不作完整组合验收结论。
+
+## 2026-12-10 Qwen4-35B VERIFY MoE 路由五合一
+
+本次能力开发使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)，基线为 `release/sglang_v0.5.22` 的 `4fecdc99`。运行时实现位于 `hcu_sglang/kernels/moe/qwen4_verify_routing.py` 和 `hcu_sglang/layers/moe/qwen4_verify.py`。Qwen4 FFN Hook 识别 TARGET_VERIFY，原 Qwen2 routed-expert 入口在计算 gate 后生成标准 TopK 输出。标准 dispatch、combine、shared expert 和 TP 归约仍由 SGLang 调用。W16A16 消费端复用 AITER 原有的两次 ASM GEMM、激活和专家聚合函数。
+
+- 通过 [配置开关](configuration.md) `SGLANG_HCU_QWEN4_VERIFY_MOE_FUSION=1` 启用。范围为 gfx936、TP2、EP1、DP1、CP1、BF16、256 专家、TopK 8、每请求 4 token、BS1–64，排序 tile 为 16。要求已启用 Lightop Softmax TopK 和 AITER W16A16，使用经验证的 Lightop `g4ba1b6` 和 AITER `g1de16f` 构建。
+- 按五段选择 kernel。BS1 的排序 CTA 独立计算元数据。BS2–19 使用形状桶位图。BS20–32 按 32 条路由分组计算位置。BS33–64 使用按实际形状编译的位图。归一化沿用 Lightop 的 FP32 树形求和和舍入，适用有限 BF16 logits。
+- Full Graph 的 warmup 初始化独占计数器和位图，每张 Graph 实例持有其工作区，同一张图的不同流分别持有工作区。停用时调用既有 Hook 链。未匹配的形状、非 VERIFY、重映射、LoRA、非 ASM 或非支持的 Graph 路径进入原流程。
+- BW47 gfx936，核心/HBM 1500/1800 MHz。以本次提交中的生产 Triton 入口运行 64 档 × 10 类输入 × eager/Graph，完成 1,280 项逐位对拍。代表 BS1/16/32/64 的 Graph 路由中位延迟分别为 5.79/8.21/10.22/13.29 µs。设备计数器和输出布局按实际加载的代码对象检查。仓库测试与集成结果见本次 PR 的验证记录。
+- 集成校验使用第 26 层 TP rank 1 检查点权重与合成 hidden states。9 个代表 BS 通过标准 dispatcher、既有 unquantized Hook 和实际 ASM 专家消费，1,540,096 个 BF16 元素逐位一致。BS12 的两张独立 Full Graph 共回放 16 次，1,572,864 个 BF16 元素逐位一致。完整 Graph trace 显示 gate GEMM、单次路由、GEMM1、激活、GEMM2、专家聚合。该测试使用单层集成环境，整模型生成与吞吐待测。
+- 本次增加的 5 项 CPU 回归和 L0 结构门禁通过。BW47 容器全量 unittest 对照基线，两侧有相同的 6 项错误。离线导览在临时输出上完成重建和检查，仓库快照由维护流程统一刷新。
+
+## 2026-12-10 PD prefill deferred-replay 官方宿主兼容
+
+基于 `release/sglang_v0.5.22`（镜像 `sglang:0.5.22-ubuntu22.04-dtk2610-py3.12-20261208-1416`，
+宿主 SGLang `0.5.22`、Plugin `0.3.2.dev77+hcu.2612071703.g60a48ea`）。现象：
+Qwen3-0.6B 以 `--disaggregation-mode prefill --disable-overlap-schedule` 起服，
+权重加载与 KV 分配全部完成后，第一个 scheduler 迭代即退出，堆栈为
+`hcu_sglang/disagg/prefill.py:1519 → AttributeError: 'Scheduler' object has no attribute '_process_deferred_reqs'`。
+同一脚本在 0.5.18 上正常。
+
+原因：插件用 `HookType.REPLACE` 整体替换了 `event_loop_normal_disagg_prefill` 与
+`event_loop_overlap_disagg_prefill`，两份实现都按内部 fork 的 forward-ingress 模型编写。
+内部 fork 在 forward 运行期间由 `_forward_with_waiting_queue_ingress` 把无法即时处理的
+控制请求塞进 `Scheduler._forward_deferred_reqs`，再由 `_process_deferred_reqs` 在下一轮循环
+开头回放。官方 0.5.22 没有 ingress 线程，`_forward_deferred_reqs`、`_process_deferred_reqs`
+以及 `_init_waiting_queue_prefetch_runtime`、`_begin_scheduler_iteration` 全都不存在。
+后两者此前已在 `hcu_sglang/disagg/scheduler.py` 装了 no-op 兜底，deferred-replay 这一处漏了，
+所以只有「非 overlap + PD prefill」这条最早进入 `_process_deferred_reqs` 的路径被打中；
+overlap 路径走 `ingest_requests`，不碰这个方法，因此只有该组合报错。
+
+修改范围：`hcu_sglang/disagg/scheduler.py` 的 `register_hooks` 增加
+`_process_deferred_reqs` 的兜底，语义与既有两个兜底一致——只在宿主缺失时安装，
+宿主自带实现永远优先；无 ingress 线程时队列必然为空，兜底为 no-op，队列非空才回放一次并清空。
+`tests/runtime/fix_pd_official_host.py` 增补三项用例：缺失时安装 no-op、队列只回放一次、
+宿主已有实现不被覆盖。
+
+本次实际验证：nmz26 容器 `yht-qwen38-0522`，gfx936 上 Qwen3-0.6B。
+补丁前用 BUG.txt 原始脚本复现 AttributeError；补丁后同脚本 P 端起服到
+`The server is fired up and ready to roll!`，`/health` 返回 200，不再出现该异常。
+对照实验去掉 `--disable-overlap-schedule` 后未打补丁也能起服，确认只有
+非 overlap 路径触发。随后起 decode（同容器另一张卡）、
+`sglang_router --pd-disaggregation --mini-lb`，经 router 发出 3 条
+`/generate` 请求全部 200 且返回正常文本，PD 传输链路通。
+
+GSM8K smoke（200 题、5-shot、`--api completion`、temperature 0、
+`--max-tokens 512`、16 并发）：PD 分离 0.400（80/200），单实例非 PD 对照
+0.405（81/200），差 1 题，属同规模抽样波动，PD 链路未引入精度退化。绝对
+分数受 Qwen3-0.6B 规模与 thinking 模板限制，不是本次改动引入。首轮曾跑出
+0.0，经查是上一轮遗留 router 仍占用 8400、新 router 绑定失败
+（`address already in use`），请求打到失去后端的旧进程返回 500，属无效数据，
+清理后重跑得到上述结果。
+
+`tests/runtime/fix_pd_official_host.py` 11 项全部通过。
+未验证：未跑全量 GSM8K 或其它精度基准，未验证 overlap 路径与 PP、DP attention、
+HiCache、大规模 EP 组合，也未在 0.5.18 宿主上回归（该镜像是内部 fork，该方法
+原生存在，属既有用法）。
+
+## 2026-12-08 Qwen4-35B BF16 PLE 主机内存分配
+
+基于 `release/sglang_v0.5.22` 的 `80f4621`。启动进程前手动执行
+`export HSA_USERPTR_FOR_PAGED_MEM=0`，并沿用 `--ple-offload-embedding`。
+该变量由 HSA 在进程级读取，Plugin 和 Adapter 均不代设。Plugin 仅在
+Qwen4-35B-A3B 的 BF16 ngram 表构造时改变分配策略。其他模型的分配代码保持原样。
+
+`hcu_sglang/models/qwen/ple.py` 根据文本配置识别正式权重和 model-view。
+从 meta 占位权重直接创建 `torch.empty(..., device="cpu", pin_memory=True)`，
+随后由原加载器写入权重。未设置变量、值非 `0` 或 `SGLANG_PLE_PIN_MEMORY=off`
+时沿用普通 CPU 表和 hostRegister。分配遇到 OOM 时记录告警并回退到这条路径，
+此时表仍可能使用 USERPTR。映射、权重加载、Graph gather 和 INT8/FP8 路径不变。
+
+在 gfx936、PyTorch 2.13.0 和原版 Adapter `68487b3` 上，跟踪 HIP 和 KFD 分配。
+64 MiB 普通 CPU 张量调用 `.pin_memory()` 后得到新地址，128 MiB 直接分配的
+张量也调用了 `hipHostMalloc`。两种写法在变量为 `0` 时均得到 GTT，为 `1`
+时均得到 USERPTR，两种内存的 `is_pinned()` 都为真。meta 张量不能直接 pin。
+
+`tests/runtime/qwen4_ple_prefetch.py` 新增 11 项，覆盖环境变量、模型匹配、
+meta 构造、OOM 回退、权重加载器绑定和分片内外的读取。与 PLE probe、activation
+合跑时，修改前 14 项通过，修改后 25 项通过。两次相同的 5 项 activation 失败：
+当前镜像中 SGLang 的 `_short_conv` 与 Plugin 的源码指纹不匹配。
+
+全尺寸探针使用 model-view 配置和 SGLang 的词表分片构造器，提供 TP2 的逻辑
+rank 和预分配输出，跳过进程组和整模加载。每个 BF16 分片形状为
+`[80001792, 128]`，有效大小约 19.07 GiB，PyTorch 向 HIP 申请了 32 GiB。
+单进程切卡时，默认捕获流在第二张卡上仍指向第一张卡，变更输入后读到旧结果。
+仅用 PyTorch 加法即可复现，显式为每张卡指定本卡捕获流后两卡均正确。
+按每卡一个独立进程复测，两块表均为 GTT，未触发大表 hostRegister。
+每个进程写入首、中、末三行，改变两次索引顺序后 Graph 回放均与预期逐位一致。
+未重启线上服务，未验证整模生成、吞吐和秒级停顿是否消失。
+
+## 2026-12-11 FLUX.2 packed FP8 加载迁入 Plugin
+
+在官方 SGLang 0.5.22 的 `baa9befa38` 和 HCU adapter `9d3fcee` 上，
+Plugin 以已安装镜像的源码版本 `8aa0453` 为基线，新增
+`multimodal_gen/loader/flux2_weights.py`。量化配置解析通过
+`resolve_transformer_quant_load_spec` 的 AROUND hook 接入。原有
+`TransformerLoader.load_state_dict_model` hook 为识别到的 FLUX.2 packed
+FP8 export 传入权重转换 iterator，普通加载和已有 TP/SP streaming 的
+上下文生命周期沿用原入口。社区 SGLang 工作树相对该上游提交零差异。
+
+导出格式规则集中在 Plugin 的模型专属文件中。模型 config 提供 hidden
+size 和 MLP 宽度，checkpoint metadata 提供 FP8 格式与 activation scheme。
+QKV 拆分、scale 分发和 AdaLN 分片顺序按对应导出约定转换。已提供外部
+iterator 的调用保留其 iterator。量化 metadata 与显式量化参数冲突时，
+沿用官方 resolver 的拒绝行为。
+
+等 scale 的 FP8 权重后处理也迁入 Plugin，包装 Diffusion 模块导入的
+`requantize_with_max_scale`。各逻辑分片的 scale 相等时直接保留 FP8 字节，
+scale 不同时调用当前有效实现。注册目标同步记录在
+`tests/contracts/hcu_source_alignment_targets.json`。
+
+本次定向回归 96 passed、40 subtests passed。新增注册及缓存别名、metadata
+传递、外部 iterator 保留、scale 分派测试与 streaming loader 回归合计
+21 passed、12 subtests passed。官方完整 checkpoint 转换后的 521 个张量，
+与此前框架内转换结果的名称、shape、dtype 和全部字节一致。
+
+nmz15 的 BW1100/gfx938、PyTorch 2.13.0、HIP 7.2.26365 上，纯上游
+SGLang 加 adapter 与 Plugin 完成 FLUX.2 Klein 9B FP8 的
+1024×1024、4 步生成，JPEG 文件与迁移前字节一致。该请求关闭 FSDP。
+同配置 FLUX.2 BF16 的 JPEG 也与迁移前字节一致。四卡 Wan2.2 T2V
+使用原 streaming state-dict 路径，完成 1280×720、17 帧、8 步生成，
+FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker 强制清理
+与 semaphore 退出警告。L0、导览构建和快照检查通过。
+量化多卡与 FSDP 的完整模型加载仍待单独验证。
