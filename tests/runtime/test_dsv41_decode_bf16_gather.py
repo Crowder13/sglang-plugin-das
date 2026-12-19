@@ -22,6 +22,8 @@ def options(quant="fp8", layout=KVLayout.V4, bf16=False, model="deepseek_v41"):
         hf_quant_config={"quant_method": quant} if isinstance(quant, str) else quant,
     )
     return SimpleNamespace(
+        _dsv4_compact_gather_enabled=False,
+        _compact_verify_gather=None,
         model_runner=SimpleNamespace(model_config=config),
         token_to_kv_pool=SimpleNamespace(kv_layout=layout, is_bf16_attention_kv_cache=bf16),
     )
@@ -200,6 +202,7 @@ def test_cp_decode_sparse_index_order(monkeypatch, cp_size, ratio, mode, v41, or
     monkeypatch.setattr(attention, "get_parallel", lambda: SimpleNamespace(attn_cp_size=cp_size))
     backend = object.__new__(attention.DeepseekV4AttnBackend)
     backend.is_dsv41 = v41
+    backend._compact_verify_gather = None
     backend._dsv4_bf16_flashmla_decode = False
     backend.head_dim_v = 512
     backend.softmax_scale = 512 ** -0.5

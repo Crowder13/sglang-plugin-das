@@ -60,7 +60,7 @@ def test_dense_mqa_row_dispatch(mqa_budget, monkeypatch, role, split, v41, mode,
     chunked = Mock()
     owner = SimpleNamespace(
         token_to_kv_pool=pool, forward_metadata=metadata, is_dsv41=v41,
-        fuse_indexer_q_prep=True, _dense_mqa_workspace=None,
+        fuse_indexer_q_prep=True, native_int8_indexer=False, _dense_mqa_workspace=None,
         _hcu_prefill_candidate_blocks=lambda *args: None, _low_ratio_index_topk_chunked=chunked,
     )
     indexer = SimpleNamespace(uses_candidates=False, queries=lambda *a, **kw: x, head_weights=lambda x: x)
