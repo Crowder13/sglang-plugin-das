@@ -5,15 +5,18 @@ import types
 import torch
 import dis
 import builtins
-from typing import Optional, Tuple, Union
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 import sglang.srt.layers.attention.linear.kda_backend as K
 import sglang.srt.layers.attention.hybrid_linear_attn_backend as H
-import sglang.srt.layers.attention.mamba.mamba2_metadata as MD
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
 globals().update({name: value for name, value in vars(K).items() if not name.startswith("__")})
 globals().update({name: value for name, value in vars(H).items() if not name.startswith("__")})
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.layers.attention.linear.kda_state_indices import prepare_fused_replay_state_indices
 from hcu_sglang.layers.attention.linear import gdn_commit
@@ -28,6 +31,16 @@ if _use_hcu_cc1d:
         causal_conv1d_fn_hcu as _hcu_causal_conv1d_fn,
         causal_conv1d_update as _hcu_causal_conv1d_update,
     )
+
+
+def _maybe_empty_kda_output(forward_batch, mixed_qkv, layer):
+    qkv_input = mixed_qkv[0] if isinstance(mixed_qkv, tuple) else mixed_qkv
+    num_tokens = qkv_input.shape[0]
+    if forward_batch.batch_size == 0 or num_tokens == 0:
+        return qkv_input.new_zeros(
+            (1, num_tokens, layer.num_v_heads, layer.head_v_dim)
+        )
+    return None
 
 
 def _run_causal_conv1d_fn(
@@ -225,7 +238,7 @@ class _DispatcherMethods:
                 # SM100 chunk prefill pipeline.
                 self.extend_kernel = cutedsl_kernel
             else:
-                # CuTe DSL prefill kernels need SM100 (Blackwell); on older GPUs
+                # CuTe DSL prefill kernels need SM10x (tcgen05); elsewhere
                 # fall back to the Triton chunk kernel.
                 self.extend_kernel = triton_kernel
                 rank0_log(
@@ -283,6 +296,12 @@ class _DispatcherMethods:
             f"packed_decode={self.supports_packed_decode}"
         )
 
+def _kda_layer_cache(backend, layer_id):
+    if hasattr(backend, "state_layer_cache"):
+        return backend.state_layer_cache(layer_id)
+    return backend.req_to_token_pool.mamba2_layer_cache(layer_id)
+
+
 class _KdaMethods:
     def __init__(self, model_runner: ModelRunner):
         super(KDAAttnBackend, self).__init__(model_runner)
@@ -292,11 +311,11 @@ class _KdaMethods:
         # The KDA pool stores conv states as [kernel-1, dim] — transposed vs
         # Mamba2/GDN's [dim, kernel-1] — so expose the transposed shape here.
         self.conv_states_shape = (
-            model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0]
-            .transpose(-1, -2)
-            .shape
+            self.state_pool.mamba_cache.conv[0].transpose(-1, -2).shape
         )
         self.use_hcu_kda = self.req_to_token_pool.mamba_pool.use_hcu_kda
+        hf = getattr(getattr(model_runner, "model_config", None), "hf_config", None)
+        self._kimi_raw_beta = getattr(hf, "model_type", None) in ("kimi_k3", "kimi_k31") and hasattr(self, "state_layer_cache")
         self.hcu_kernel = None
         if self.use_hcu_kda:
             from hcu_sglang.layers.attention.linear.kda_hcu import HcuKDAKernel
@@ -328,9 +347,7 @@ class _KdaMethods:
                 )
             self.kernel_dispatcher = None
         else:
-            self.kernel_dispatcher = KDAKernelDispatcher(
-                decode_backend, prefill_backend, verify_backend
-            )
+            self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
         if prefill_backend.is_flashinfer():
             _validate_flashinfer_kda_prefill(
                 chunk_size=self.mamba_chunk_size,
@@ -350,17 +367,23 @@ class _KdaMethods:
             and verify_backend.is_triton()
             and self.kernel_dispatcher.verify_kernel.supports_fused_chain_verify
         ):
-            try:
-                from sglang.kernels.ops.attention.linear.fused_kda_conv_recurrent_verify import (
-                    fused_kda_conv_gating_verify,
-                )
-            except ImportError:
-                from sglang.kernels.ops.attention.fla.fused_kda_conv_recurrent_verify import (
-                    fused_kda_conv_gating_verify,
-                )
+            from sglang.kernels.ops.attention.linear.fused_kda_conv_recurrent_verify import (
+                fused_kda_conv_gating_verify,
+            )
 
             self._fused_chain_verify_fn = fused_kda_conv_gating_verify
             rank0_log("KDA fused chain-verify kernel enabled (topk==1 path).")
+        if is_gfx95_supported() and verify_backend.is_triton():
+            from sglang.srt.layers.attention.linear.kda_backend_hip import (
+                kda_chain_verify_gfx950,
+            )
+
+            self._hip_chain_verify_fn = kda_chain_verify_gfx950
+        if is_gfx95_supported():
+            from sglang.kernels.ops.attention.linear import kda_gfx950_prefill
+
+            # Breakable prefill graphs capture the HIP extend; load it before capture.
+            kda_gfx950_prefill.preload()
         # Per-request row index into the speculative `intermediate_ssm` scratch,
         # used by the MTP / target_verify path (mirrors GDNAttnBackend). Sized
         # past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
@@ -387,6 +410,14 @@ class _KdaMethods:
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super(KDAAttnBackend, self).init_forward_metadata(forward_batch)
+        if (
+            self.kernel_dispatcher is not None
+            and self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            self.forward_metadata.query_start_loc_i64 = (
+                self.forward_metadata.query_start_loc.to(torch.int64)
+            )
         if self.forward_metadata.has_mamba_track_mask:
             if self.forward_metadata.mamba_track_mask_indices is None:
                 self.forward_metadata.mamba_track_mask_indices = (
@@ -418,6 +449,71 @@ class _KdaMethods:
                     self.mamba_chunk_size,
                 )
 
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+
+        super(KDAAttnBackend, self).init_cuda_graph_state(max_bs, max_num_tokens)
+        if not (self.use_hcu_kda and envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()):
+            return
+        if max_num_tokens % max_bs != 0:
+            raise AssertionError(
+                f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
+            )
+        self._precompile_tilelang_verify(max_bs, max_num_tokens // max_bs)
+
+    def _precompile_tilelang_verify(self, max_bs: int, draft_token_num: int) -> None:
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.runner.base_cuda_graph_runner import get_batch_sizes_to_capture
+
+        mamba_pool = self.req_to_token_pool.mamba_pool
+        if not (
+            getattr(mamba_pool, "use_hcu_kda_replayssm", False)
+            and envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()
+            and not getattr(mamba_pool, "replayssm_request_ring", False)
+            and 2 <= draft_token_num <= 8
+        ):
+            return
+        from hcu_sglang.layers.attention.linear.kda_kernels.kda_tilelang_verify import precompile
+
+        spec_cache = mamba_pool.mamba_cache
+        ring = spec_cache.replayssm_g
+        _, pool_slots, hv, window_len, k_dim = ring.shape
+        _, _, v_dim, k_check = spec_cache.temporal[0].shape
+        if k_check != k_dim:
+            raise ValueError("KDA replay ring and temporal state dimensions disagree")
+        bs_list = [
+            bs for bs in get_batch_sizes_to_capture(
+                self._model_runner, captured_req_width=draft_token_num
+            )[0] if 1 <= bs <= max_bs
+        ]
+        qkv_stride = hv * (2 * k_dim + v_dim)
+        beta_stride = hv
+        if envs.SGLANG_GLM5_NEXT_FUSE_QKVBFG.get():
+            beta_stride += qkv_stride + 2 * k_dim
+        precompile(
+            n_list=bs_list,
+            S=draft_token_num,
+            HV=hv,
+            K=k_dim,
+            V=v_dim,
+            P=pool_slots,
+            PR=pool_slots,
+            W=window_len,
+            pool_dtype=str(spec_cache.temporal.dtype).removeprefix("torch."),
+            defer=getattr(mamba_pool, "replayssm_pending", None) is not None,
+            a_stride=hv * k_dim,
+            b_stride=beta_stride,
+            q_stride=qkv_stride,
+            k_stride=qkv_stride,
+            v_stride=qkv_stride,
+            h0_stride=spec_cache.temporal[0].stride(0),
+            rv_slot=spec_cache.replayssm_rawv[0].stride(0),
+            rk_slot=spec_cache.replayssm_rawk[0].stride(0),
+            rg_slot=spec_cache.replayssm_g[0].stride(0),
+            rb_slot=spec_cache.replayssm_beta[0].stride(0),
+        )
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -427,12 +523,16 @@ class _KdaMethods:
         b: torch.Tensor,
         **kwargs,
     ):
+        empty_output = _maybe_empty_kda_output(forward_batch, mixed_qkv, layer)
+        if empty_output is not None:
+            return empty_output
+
         if self.use_hcu_kda:
             return self._hcu_forward_decode(
                 layer, forward_batch, mixed_qkv, a, b, **kwargs
             )
 
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
@@ -454,6 +554,7 @@ class _KdaMethods:
         if replayssm_d is None and deferred_f_b and is_gfx95_supported():
             fused_static = getattr(layer, "_k3_hip_fused_decode_args", None)
             fused_backend = getattr(layer, "_k3_hip_fused_decode_backend", "")
+            fused_ops = getattr(layer, "_k3_hip_fused_decode_ops", None)
             onorm_gate = getattr(layer, "_k3_onorm_gate", None)
             if fused_static is not None and onorm_gate is not None:
                 f_b_weight, norm_weight, norm_eps, a_log = fused_static
@@ -464,7 +565,7 @@ class _KdaMethods:
                 out = mixed_qkv.new_empty(
                     (1, mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim)
                 )
-                if fused_backend == "aiter" and kda_fused_decode_aiter_hip.covered(
+                if fused_ops is not None and fused_ops.covered(
                     a,
                     f_b_weight,
                     mixed_qkv,
@@ -475,7 +576,7 @@ class _KdaMethods:
                     output_gate,
                     norm_weight,
                 ):
-                    core_attn_out = kda_fused_decode_aiter_hip.run(
+                    core_attn_out = fused_ops.run(
                         f_a=a,
                         f_b_weight=f_b_weight,
                         mixed_qkv=mixed_qkv,
@@ -673,6 +774,26 @@ class _KdaMethods:
 
         return core_attn_out
 
+    def supports_prefill_graph_extend(self) -> bool:
+        # HCU KDA dispatches through its own kernel: there is no extend kernel
+        # to ask, and its extend never runs on the prefill graph tables.
+        if self.kernel_dispatcher is None:
+            return False
+        return (
+            not envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
+            and (
+                isinstance(self.kernel_dispatcher.extend_kernel, TritonKDAKernel)
+                or getattr(
+                    self.kernel_dispatcher.extend_kernel,
+                    "prefill_graph_wrapper_cls",
+                    None,
+                )
+                is not None
+            )
+            # Fused-accept staging (flashinfer verify) writes per extend.
+            and self.accept_lens_pool is None
+        )
+
     def forward_extend(
         self,
         layer: RadixLinearAttention,
@@ -682,6 +803,10 @@ class _KdaMethods:
         b: torch.Tensor,
         **kwargs,
     ):
+        empty_output = _maybe_empty_kda_output(forward_batch, mixed_qkv, layer)
+        if empty_output is not None:
+            return empty_output
+
         # MTP / speculative-decode verify is a multi-token-per-seq path with
         # per-step state checkpointing + central rollback; handled separately.
         if self.use_hcu_kda:
@@ -690,12 +815,37 @@ class _KdaMethods:
             )
 
         if forward_batch.forward_mode.is_target_verify():
-            return self._forward_target_verify(layer, forward_batch, mixed_qkv, a, b)
+            physical_num_tokens = mixed_qkv.shape[0]
+            logical_num_tokens = physical_num_tokens
+            if forward_batch.ragged_verify_layout is None:
+                # MoE may append token padding that is not a complete verify
+                # sequence. Keep it out of convolution and state updates.
+                logical_num_tokens = (
+                    self.forward_metadata.query_start_loc.shape[0] - 1
+                ) * forward_batch.spec_info.draft_token_num
+                mixed_qkv = mixed_qkv[:logical_num_tokens]
+                a = a[:, :logical_num_tokens]
+                b = b[:, :logical_num_tokens]
+            core_attn_out = self._forward_target_verify(
+                layer, forward_batch, mixed_qkv, a, b
+            )
+            if logical_num_tokens < physical_num_tokens:
+                pad = core_attn_out.new_zeros(
+                    (1, physical_num_tokens - logical_num_tokens)
+                    + tuple(core_attn_out.shape[2:])
+                )
+                core_attn_out = torch.cat((core_attn_out, pad), dim=1)
+            return core_attn_out
 
         if self.prefill_graph_metadata is not None:
             # Breakable prefill CUDA graph bucket: host-free chain on static
             # tables refreshed before each replay.
-            layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+            from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
+                capture_layer_wait,
+            )
+
+            capture_layer_wait(layer.layer_id)
+            layer_cache = self.state_layer_cache(layer.layer_id)
             return kda_extend_in_graph(
                 layer=layer,
                 meta=self.prefill_graph_metadata,
@@ -710,7 +860,7 @@ class _KdaMethods:
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
 
-        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0].transpose(-1, -2)
 
         ssm_states = mamba_cache_params.temporal
@@ -788,10 +938,9 @@ class _KdaMethods:
                 seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             ).transpose(0, 1)
         else:
-            qkv = self._convolve_prefill(
+            q, k, v = self._convolve_prefill(
                 layer, forward_batch, mixed_qkv, conv_states, cache_indices
             )
-            q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
 
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
@@ -816,7 +965,7 @@ class _KdaMethods:
             # Check the kernel the dispatcher will actually run (safe-gate
             # reroute included), not just the configured one.
             extend_kernel = self.kernel_dispatcher.effective_extend_kernel(
-                layer.lower_bound, q.shape[1]
+                layer.lower_bound, q.shape[1], query_start_loc.numel() - 1
             )
             assert extend_kernel.supports_track_state_snapshot, (
                 f"{type(extend_kernel).__name__} cannot write the fp32 track "
@@ -838,6 +987,7 @@ class _KdaMethods:
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            query_start_loc_i64=self.forward_metadata.query_start_loc_i64,
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,
@@ -909,7 +1059,7 @@ class _KdaMethods:
         b: torch.Tensor,
         **kwargs,
     ):
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
@@ -1007,7 +1157,7 @@ class _KdaMethods:
         retrieve_next_sibling = forward_metadata.retrieve_next_sibling
         retrieve_parent_token = forward_metadata.retrieve_parent_token
 
-        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0].transpose(-1, -2)
 
         ssm_states = mamba_cache_params.temporal
@@ -1106,16 +1256,7 @@ class _KdaMethods:
             replayssm_on = mamba_pool.use_hcu_kda_replayssm
             if not replayssm_on:
                 assert mamba_cache_params.intermediate_ssm is not None
-            replayssm_kwargs = {}
-            if replayssm_on:
-                replayssm_kwargs = dict(
-                    cache_replayssm_inputs=True,
-                    replayssm_rawv=mamba_cache_params.replayssm_rawv,
-                    replayssm_rawk=mamba_cache_params.replayssm_rawk,
-                    replayssm_g=mamba_cache_params.replayssm_g,
-                    replayssm_beta=mamba_cache_params.replayssm_beta,
-                )
-            core_attn_out = self.hcu_kernel.target_verify(
+            verify_kwargs = dict(
                 A_log=layer.A_log,
                 dt_bias=layer.dt_bias,
                 q=q,
@@ -1123,11 +1264,6 @@ class _KdaMethods:
                 v=v,
                 a=a,
                 b=b,
-                ssm_states=ssm_states,
-                cache_indices=cache_indices,
-                query_start_loc=query_start_loc,
-                intermediate_states_buffer=mamba_cache_params.intermediate_ssm,
-                intermediate_state_indices=intermediate_state_indices,
                 cache_steps=draft_token_num,
                 retrieve_parent_token=retrieve_parent_token,
                 beta_scale=getattr(layer, "beta_scale", 1.0),
@@ -1136,13 +1272,50 @@ class _KdaMethods:
                     if getattr(layer, "safe_gate", True)
                     else None
                 ),
-                **replayssm_kwargs,
             )
+            if replayssm_on:
+                verify_kwargs.update(
+                    cache_replayssm_inputs=True,
+                    replayssm_rawv=mamba_cache_params.replayssm_rawv,
+                    replayssm_rawk=mamba_cache_params.replayssm_rawk,
+                    replayssm_g=mamba_cache_params.replayssm_g,
+                    replayssm_beta=mamba_cache_params.replayssm_beta,
+                )
+            if replayssm_on and getattr(mamba_pool, "replayssm_request_ring", False):
+                from hcu_sglang.layers.attention.linear.kda_kernels.fused_sigmoid_gating_recurrent import (
+                    fused_sigmoid_gating_delta_rule_update,
+                )
+
+                assert forward_metadata.replayssm_ring_indices is not None
+                core_attn_out = fused_sigmoid_gating_delta_rule_update(
+                    initial_state_source=ssm_states,
+                    initial_state_indices=cache_indices,
+                    ring_indices=forward_metadata.replayssm_ring_indices,
+                    cu_seqlens=query_start_loc,
+                    use_qk_l2norm_in_kernel=True,
+                    softplus_beta=1.0,
+                    softplus_threshold=20.0,
+                    is_kda=True,
+                    disable_state_update=True,
+                    **verify_kwargs,
+                )
+            else:
+                core_attn_out = self.hcu_kernel.target_verify(
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    intermediate_states_buffer=mamba_cache_params.intermediate_ssm,
+                    intermediate_state_indices=intermediate_state_indices,
+                    replayssm_pending=getattr(mamba_pool, "replayssm_pending", None),
+                    **verify_kwargs,
+                )
         else:
             # Main models may supply raw flattened gate/beta; GLM already supplies
             # [1, T, H, K] gates and activated beta on extend.
-            if a.ndim != 4:
+            flat_gate = a.ndim != 4
+            if flat_gate:
                 a = a.reshape(1, q.shape[1], -1, layer.head_k_dim)
+            if flat_gate or self._kimi_raw_beta:
                 b = b.reshape(1, q.shape[1], -1).float().sigmoid() * getattr(
                     layer, "beta_scale", 1.0
                 )
@@ -1218,6 +1391,10 @@ class _BaseMethods:
         self.is_draft_worker = model_runner.is_draft_worker
         self.req_to_token_pool: HybridReqToTokenPool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
+        # State views and local layer indices come from the same router binding.
+        router = self.token_to_kv_pool.layer_router
+        self.state_pool = router.part_view(STATE_PART)
+        self.state_layer_indices = router.part_indices(STATE_PART)
         self.enable_unified_memory = get_memory().enable_unified_memory
         # model_config must not be touched here: backend selection reads the
         # linear_attn_backends stamp first, and that guard test constructs
@@ -1225,16 +1402,21 @@ class _BaseMethods:
         self._model_runner = model_runner
         self._mamba_chunk_size: Optional[int] = None
         pool = self.req_to_token_pool
+        # The request table's slot ids as the state pool indexes them: the
+        # identity or one gather through the id space's table, both of which
+        # `fused_replay_state_indices` reproduces in its own launch.
+        self._state_ids = model_runner.runner_ids.state_ids(pool.state_sub_pool)
+        # Request rows as a request-scoped ReplaySSM ring indexes them: the
+        # identity on static pools, the request sub-pool's units under unified.
+        self._ring_ids = model_runner.runner_ids.request_ids()
         self._fused_state_indices_ok = (
-            torch.device(self.device).type == "cuda"
-            and isinstance(pool, HybridReqToTokenPool)
-            and pool.mamba_translate_is_fusable
+            torch.device(self.device).type == "cuda" and pool.holds_state_slots
         )
         # Keep the original Triton fusion unless HIP C++ is explicitly enabled.
         self._fused_replay_state_indices = fused_replay_state_indices
         if (
             self._fused_state_indices_ok
-            and pool.mamba_v2p_table is None
+            and self._state_ids.read_v2p is None
             and get_bool_env_var(
                 "SGLANG_USE_FUSED_REPLAY_STATE_INDICES", default="false"
             )
@@ -1256,6 +1438,7 @@ class _BaseMethods:
         # unless --enable-linear-replayssm is set.
         self.replayssm_write_pos_list = None
         self.replayssm_force_flush_list = None
+        self.replayssm_ring_indices_list = None
         self.query_start_loc_list = []
         self.retrieve_next_token_list = []
         self.retrieve_next_sibling_list = []
@@ -1269,7 +1452,15 @@ class _BaseMethods:
 
     def _forward_metadata(self, forward_batch: ForwardBatch):
         bs = forward_batch.batch_size
+        if bs == 0:
+            return ForwardMetadata(
+                query_start_loc=forward_batch.seq_lens.new_zeros(1, dtype=torch.int32),
+                mamba_cache_indices=forward_batch.req_pool_indices.new_empty(0, dtype=torch.int32),
+                logical_num_tokens=0,
+            )
+
         _refresh_handoff_rows(self, bs, forward_batch.req_pool_indices)
+        logical_mode = forward_batch.logical_forward_mode
 
         logical_mode = forward_batch.logical_forward_mode
 
@@ -1295,10 +1486,17 @@ class _BaseMethods:
             forward_batch.req_pool_indices
         )
         mamba_cache_indices = self._translate_mamba_indices(mamba_cache_indices)
+        replayssm_ring_indices = None
+        if self._replayssm_request_ring():
+            replayssm_ring_indices = self._ring_ids.ids(
+                forward_batch.req_pool_indices[:bs]
+            ).to(dtype=torch.int32)
         if forward_batch.mamba_track_indices is not None:
+            # Kept int64 when translated: every layer's track writes index the pool
+            # with these, and indexing with an int32 tensor casts it to int64 each time.
             forward_batch.mamba_track_indices = self._translate_mamba_indices(
                 forward_batch.mamba_track_indices
-            )
+            ).to(torch.int64)
         # Resolve the tracked-row selection once per forward
         cpu_track_metadata = self._has_cpu_prefill_track_metadata(forward_batch)
         if cpu_track_metadata:
@@ -1328,7 +1526,7 @@ class _BaseMethods:
             # (advance-by-accept-count once per verify step). Advancing it here as
             # well inserts one phantom/stale ring entry per step and cumulatively
             # poisons the reconstruction (degenerate repetition at 10k+ tokens).
-            mamba_pool = getattr(self.req_to_token_pool, "mamba_pool", None)
+            mamba_pool = self.state_pool
             write_pos_buf = (
                 mamba_pool.replayssm_write_pos
                 if mamba_pool is not None and mamba_pool.enable_linear_replayssm
@@ -1343,7 +1541,7 @@ class _BaseMethods:
                 L = mamba_pool.linear_replayssm_cache_len
                 # KDA has no radix coordination: flush only on the natural write_pos
                 # == L-1 wrap. GDN adds the radix-aligned force-flush below.
-                is_kda = getattr(mamba_pool, "replayssm_is_kda", False)
+                is_kda = mamba_pool.replayssm_is_kda
                 # Force-flush on the radix track's seq_lens % mamba_track_interval
                 # == 0 boundary so the ring folds into temporal[slot] when read.
                 if not is_kda:
@@ -1387,7 +1585,11 @@ class _BaseMethods:
                 # full-attention layers.
                 query_start_loc = None
             elif forward_batch.forward_mode.is_target_verify():
-                ragged_layout = forward_batch.spec_info.ragged_verify_layout
+                ragged_layout = getattr(forward_batch, "ragged_verify_layout", None)
+                if ragged_layout is None:
+                    ragged_layout = getattr(
+                        forward_batch.spec_info, "ragged_verify_layout", None
+                    )
                 if ragged_layout is not None:
                     # Compact ragged verify: variable per-request verify lens.
                     query_start_loc = ragged_layout.qo_indptr_device
@@ -1449,6 +1651,7 @@ class _BaseMethods:
             logical_num_tokens=logical_num_tokens,
             mamba_track_mask_indices=track_mask_indices,
             mamba_cache_indices=mamba_cache_indices,
+            replayssm_ring_indices=replayssm_ring_indices,
             # Physical track destinations (None when tracking off); cuda-graph
             # supplies this via the static backend buffer in _replay_metadata.
             mamba_track_indices=getattr(forward_batch, "mamba_track_indices", None),
@@ -1496,6 +1699,7 @@ class _BaseMethods:
         num_padding: Optional[int] = None,
         in_capture: bool = False,
         mamba_track_indices: Optional[torch.Tensor] = None,
+        ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
     ):
         if num_padding is None:
             if seq_lens_cpu is None:
@@ -1515,7 +1719,7 @@ class _BaseMethods:
                 out_state_indices=self.state_indices_list[bs - 1],
                 valid_bs=bs - int(num_padding),
                 total_bs=bs,
-                v2p=self.req_to_token_pool.mamba_v2p_table,
+                v2p=self._state_ids.read_v2p,
             )
         else:
             # Make sure forward metadata is correctly handled for padding reqs
@@ -1538,7 +1742,7 @@ class _BaseMethods:
                 mamba_indices.detach().cpu(),
                 valid_bs=valid_bs,
                 total_bs=bs,
-                num_state_slots=self.req_to_token_pool.mamba_pool.size + 1,
+                num_state_slots=self.state_pool.size + 1,
                 pad_slot_id=self.pad_slot_id,
             )
         # Refresh the static track-dest buffer in-place (translated); the captured
@@ -1558,7 +1762,7 @@ class _BaseMethods:
         replayssm_write_pos = None
         replayssm_force_flush = None
         if self.replayssm_write_pos_list is not None:
-            mamba_pool = self.req_to_token_pool.mamba_pool
+            mamba_pool = self.state_pool
             write_pos_buf = mamba_pool.replayssm_write_pos
             static_wp = self.replayssm_write_pos_list[bs - 1]
             static_ff = self.replayssm_force_flush_list[bs - 1]
@@ -1576,7 +1780,7 @@ class _BaseMethods:
                 # (same condition as the radix track). Zeroed during capture.
                 force_flush_dev = None
                 # KDA: no radix coordination -> leave zeroed so the advance is a pure wrap.
-                is_kda = getattr(mamba_pool, "replayssm_is_kda", False)
+                is_kda = mamba_pool.replayssm_is_kda
                 if (
                     not is_kda
                     and forward_mode.is_decode_or_idle()
@@ -1630,18 +1834,19 @@ class _BaseMethods:
                     bs - num_padding
                 )
         elif forward_mode.is_target_verify():
-            ragged_layout = (
-                spec_info.ragged_verify_layout if spec_info is not None else None
-            )
-            if ragged_layout is not None:
+            if ragged_verify_layout is None:
+                ragged_verify_layout = getattr(spec_info, "ragged_verify_layout", None)
+            if ragged_verify_layout is not None:
                 # Mamba kernels index dense [bs, N] scratch, so they need the
                 # capped variant (see padded_to_bucket). Padding rows carry
                 # mamba slot -1 and are skipped.
-                if ragged_layout.bs != bs or ragged_layout.cap is None:
-                    ragged_layout = ragged_layout.padded_to_bucket(
+                if ragged_verify_layout.bs != bs or ragged_verify_layout.cap is None:
+                    ragged_verify_layout = ragged_verify_layout.padded_to_bucket(
                         padded_bs=bs, cap=spec_info.draft_token_num
                     )
-                self.query_start_loc_list[bs - 1].copy_(ragged_layout.qo_indptr_device)
+                self.query_start_loc_list[bs - 1].copy_(
+                    ragged_verify_layout.qo_indptr_device
+                )
             elif num_padding == 0:
                 self.query_start_loc_list[bs - 1].copy_(
                     self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
@@ -1678,6 +1883,9 @@ class _BaseMethods:
                 retrieve_parent_token=self.retrieve_parent_token_list[bs - 1],
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
+                replayssm_ring_indices=self._fill_replayssm_ring_indices(
+                    bs, req_pool_indices, num_padding
+                ),
             )
         else:
             return ForwardMetadata(
@@ -1686,6 +1894,9 @@ class _BaseMethods:
                 mamba_track_indices=track_buf,
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
+                replayssm_ring_indices=self._fill_replayssm_ring_indices(
+                    bs, req_pool_indices, num_padding
+                ),
             )
 
 
@@ -1738,34 +1949,6 @@ def _scatter_track_rows(mamba_caches, track_indices, track_steps,
 
 
 class _HybridMethods:
-    def get_indexer_metadata(self, layer_id: int, forward_batch: ForwardBatch):
-        if layer_id in self.full_attn_layers:
-            return self.full_attn_backend.get_indexer_metadata(layer_id, forward_batch)
-        return None
-
-    def init_forward_metadata_capture_cpu_graph(
-        self,
-        bs: int,
-        num_tokens: int,
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        out_cache_loc: torch.Tensor,
-        encoder_lens: Optional[torch.Tensor],
-        forward_mode: ForwardMode,
-        spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
-    ):
-        for attn_backend in self.attn_backend_list:
-            attn_backend.init_forward_metadata_capture_cpu_graph(
-                bs,
-                num_tokens,
-                req_pool_indices,
-                seq_lens,
-                out_cache_loc,
-                encoder_lens,
-                forward_mode,
-                spec_info,
-            )
-
     def forward(
         self,
         q: Optional[torch.Tensor] = None,  # For full attention
@@ -1791,6 +1974,8 @@ class _HybridMethods:
 
         if forward_batch.forward_mode.is_idle():
             if is_linear_attn:
+                if isinstance(mixed_qkv, tuple):
+                    mixed_qkv = mixed_qkv[0]
                 return mixed_qkv.new_empty(
                     mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
                 )
@@ -1829,43 +2014,32 @@ class _HybridMethods:
         mamba_steps_to_track: Optional[torch.Tensor],
         model,
         req_pool_indices: Optional[torch.Tensor] = None,
+        state_slots: Optional[ForwardStateSlots] = None,
     ):
-        """Commit accepted Mamba states; PP rows identify the delayed batch."""
+        """Commit accepted Mamba states; PP rows identify the delayed batch.
+        Writes ``state_slots``; ``mamba_track_indices`` only says whether to track."""
         request_number = last_correct_step_indices.shape[0]
         src_indices_raw = None
         if pp_spec_stable_rows_enabled() and req_pool_indices is not None:
             src_indices_raw = req_pool_indices[:request_number]
 
-        # `mamba_track_indices` is VIRTUAL; the scatter writes physical views.
+        if state_slots is None:
+            state_slots = self.forward_state_slots(request_number, mamba_track_indices)
+        state_indices_tensor = state_slots.working[:request_number]
         if mamba_track_indices is not None:
-            mamba_track_indices = self.linear_attn_backend._translate_mamba_indices(
-                mamba_track_indices
-            )
+            assert state_slots.track is not None
+            mamba_track_indices = state_slots.track[:request_number]
 
-        if src_indices_raw is not None:
-            state_indices_tensor = self.linear_attn_backend._translate_mamba_indices(
-                self.linear_attn_backend.req_to_token_pool.get_mamba_indices(
-                    req_pool_indices[:request_number]
-                )
-            )
-        else:
-            state_indices_tensor = (
-                self.linear_attn_backend.forward_metadata.mamba_cache_indices[
-                    :request_number
-                ]
-            )
+        mamba_pool = self.linear_attn_backend.state_pool
+        mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
 
-        req_pool = self.linear_attn_backend.req_to_token_pool
-        mamba_caches = req_pool.get_speculative_mamba2_params_all_layers()
-
-        # ReplaySSM-KDA: the accepted drafts live in the per-slot ring (written
-        # during verify); no intermediate_ssm is allocated. Replay the accepted
+        # ReplaySSM-KDA: the accepted drafts live in the ring (written during
+        # verify); no intermediate_ssm is allocated. Replay the accepted
         # prefix into `temporal` instead of scattering an intermediate state.
         # dspark/dflash call this method directly; the generic spec_utils commit
         # handles replayssm before reaching here (returns early), so this branch is
         # only hit by the direct callers. Chain layout only (topk <= 1), so
         # accept_lens == last_correct_step_indices + 1.
-        mamba_pool = req_pool.mamba_pool
         if getattr(mamba_pool, "gdn_ssm_replay", False):
             from hcu_sglang.layers.attention.linear.gdn_ssm_replay import commit
             from sglang.srt.runtime_context import get_memory
@@ -1883,14 +2057,19 @@ class _HybridMethods:
                 src_indices_raw,
             )
             return
-        if getattr(mamba_pool, "replayssm_is_kda", False):
+        if mamba_pool.replayssm_is_kda:
             from hcu_sglang.layers.attention.linear.kda_replayssm import (
                 commit_kda_replayssm_after_verify,
             )
 
+            ring_indices = None
+            if mamba_pool.replayssm_request_ring:
+                assert state_slots.ring is not None, "request-scoped ring without rows"
+                ring_indices = state_slots.ring[:request_number]
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
                 use_hcu_kda=mamba_pool.use_hcu_kda,
+                pending=getattr(mamba_pool, "replayssm_pending", None),
                 state_batch_indices=state_indices_tensor,
                 accept_lens=last_correct_step_indices + 1,
                 last_correct_step_indices=last_correct_step_indices,
@@ -1898,6 +2077,46 @@ class _HybridMethods:
                 mamba_steps_to_track=mamba_steps_to_track,
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
+                ring_indices=ring_indices,
+            )
+            return
+
+        # ReplaySSM-GDN (the request cursors exist only there): the verify
+        # appended this window's drafts to the compact request ring and wrote
+        # no snapshots. Fold every accepted window, so `temporal` is the
+        # committed state after each step as with the KDA fold above; radix
+        # donation and state copies read the slot directly. Chain layout only.
+        if getattr(mamba_pool, "replayssm_cache_base", None) is not None:
+            if request_number == 0:
+                return
+            assert state_slots.ring is not None, (
+                "the GDN ReplaySSM commit needs the ring rows its verify resolved"
+            )
+            from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+                commit_gdn_replayssm_after_verify,
+            )
+
+            commit_gdn_replayssm_after_verify(
+                spec_state=mamba_caches,
+                write_pos=mamba_pool.replayssm_spec_write_pos,
+                cache_base=mamba_pool.replayssm_cache_base,
+                is_flush=mamba_pool.replayssm_is_flush,
+                state_batch_indices=state_indices_tensor,
+                replay_indices=state_slots.ring[:request_number],
+                accept_lens=last_correct_step_indices + 1,
+                last_correct_step_indices=last_correct_step_indices,
+                fold_every_commit=True,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+                src_indices_raw=src_indices_raw,
+                null_block_id=-1,
+            )
+            self._update_ple_state_after_mtp_verify(
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+                src_indices_raw,
             )
             return
 
@@ -1927,6 +2146,13 @@ class _HybridMethods:
             )
             return
 
+        assert (
+            mamba_caches.temporal.numel() == 0
+            or mamba_caches.intermediate_ssm is not None
+        ), (
+            "per-draft SSM snapshots are not allocated (ReplaySSM spec verify), "
+            "but no ReplaySSM commit handled this pool"
+        )
         linear = self.linear_attn_backend
 
         # Handoff state is request-private: the request-pool row is its scratch
@@ -2017,116 +2243,6 @@ class _HybridMethods:
             int(mamba_caches.intermediate_ssm.shape[2]),
         )
 
-class _MetadataMethods:
-    def prepare_mixed(
-        cls,
-        forward_metadata: ForwardMetadata,
-        chunk_size: int,
-        forward_batch: ForwardBatch,
-    ) -> "Mamba2Metadata":
-        """This path cannot run with CUDA graph, as it contains extend requests."""
-        if (
-            forward_batch.extend_num_tokens is None
-            or forward_batch.logical_forward_mode.is_decode()
-        ):
-            draft_token_num = (
-                forward_batch.spec_info.draft_token_num
-                if forward_batch.spec_info is not None
-                else 1
-            )
-            return cls.prepare_decode(
-                forward_metadata,
-                forward_batch.seq_lens,
-                is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                draft_token_num=draft_token_num,
-            )
-        extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
-        if extend_seq_lens_cpu is None:
-            num_prefills = len(forward_batch.extend_seq_lens)
-        else:
-            num_prefills = len(extend_seq_lens_cpu)
-        if extend_seq_lens_cpu is not None:
-            num_prefill_tokens = int(sum(extend_seq_lens_cpu))
-        else:
-            num_prefill_tokens = int(forward_batch.extend_num_tokens)
-        num_decodes = len(forward_batch.seq_lens) - num_prefills
-        context_lens_tensor = forward_batch.extend_prefix_lens
-        assert context_lens_tensor is not None
-        has_initial_states = context_lens_tensor > 0
-        prep_initial_states = torch.any(has_initial_states[:num_prefills]).item()
-
-        query_start_loc = forward_metadata.query_start_loc[: num_prefills + 1]
-        _seq_idx_output_size = (
-            num_prefill_tokens if extend_seq_lens_cpu is not None else None
-        )
-        seq_idx = torch.repeat_interleave(
-            torch.arange(
-                num_prefills, dtype=torch.int32, device=query_start_loc.device
-            ),
-            query_start_loc.diff(),
-            output_size=_seq_idx_output_size,
-        )
-        seq_idx.unsqueeze_(0)
-
-        # We compute metadata for chunked prefill once at the top level model
-        # forward and reuse them in mamba layers. If not needed, they will be
-        # ignored inside mamba kernels.
-        chunk_offsets, chunk_indices = None, None
-        if prep_initial_states:
-            chunk_indices, chunk_offsets = (
-                cls._query_start_loc_to_chunk_indices_offsets(
-                    query_start_loc, chunk_size, num_prefill_tokens
-                )
-            )
-
-        draft_token_num = (
-            getattr(forward_batch.spec_info, "draft_token_num", 1)
-            if forward_batch.spec_info is not None
-            else 1
-        )
-        # Resolve the tracked-row selection once per forward
-        mamba_track_mask_indices = None
-        conv_states_mask_indices = None
-        if forward_metadata.has_mamba_track_mask:
-            mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
-                as_tuple=True
-            )[0]
-            conv_states_mask_indices = forward_batch.mamba_track_indices[
-                mamba_track_mask_indices
-            ]
-        return Mamba2Metadata(
-            query_start_loc=query_start_loc,
-            mamba_cache_indices=forward_metadata.mamba_cache_indices,
-            mamba_track_indices=forward_metadata.mamba_track_indices,
-            retrieve_next_token=forward_metadata.retrieve_next_token,
-            retrieve_next_sibling=forward_metadata.retrieve_next_sibling,
-            retrieve_parent_token=forward_metadata.retrieve_parent_token,
-            track_conv_indices=forward_metadata.track_conv_indices,
-            track_ssm_h_src=forward_metadata.track_ssm_h_src,
-            track_ssm_h_dst=forward_metadata.track_ssm_h_dst,
-            track_ssm_final_src=forward_metadata.track_ssm_final_src,
-            track_ssm_final_dst=forward_metadata.track_ssm_final_dst,
-            track_ssm_seq_idx=forward_metadata.track_ssm_seq_idx,
-            track_ssm_end_locs=forward_metadata.track_ssm_end_locs,
-            track_ssm_recompute_dst=forward_metadata.track_ssm_recompute_dst,
-            has_mamba_track_mask=forward_metadata.has_mamba_track_mask,
-            mamba_track_mask_indices=mamba_track_mask_indices,
-            conv_states_mask_indices=conv_states_mask_indices,
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            num_decodes=num_decodes,
-            is_target_verify=forward_batch.forward_mode.is_target_verify(),
-            draft_token_num=draft_token_num,
-            mixed_metadata=cls.MixedMetadata(
-                has_initial_states=has_initial_states,
-                prep_initial_states=prep_initial_states,
-                chunk_size=chunk_size,
-                seq_idx=seq_idx,
-                chunk_indices=chunk_indices,
-                chunk_offsets=chunk_offsets,
-                extend_seq_lens_cpu=extend_seq_lens_cpu,
-            ),
-        )
 _REGISTERED = False
 
 
@@ -2161,10 +2277,69 @@ def _bind(raw, module, owner, name, decorators):
     return fn
 
 
+def _install_state_slot_hooks(base, hybrid):
+    from functools import wraps
+
+    forward = base._forward_metadata
+    capture = base._capture_metadata
+    replay = base._replay_metadata
+    commit = hybrid.update_mamba_state_after_mtp_verify
+    hcu_commit = _bind(_HybridMethods.update_mamba_state_after_mtp_verify, H, hybrid,
+                       "update_mamba_state_after_mtp_verify", [])
+
+    def refresh(self, bs, indices, padding=0):
+        if bs and gdn_commit.enabled():
+            if not hasattr(self, "handoff_rows_list"):
+                self.handoff_rows_list = []
+            _refresh_handoff_rows(self, bs, indices, padding)
+
+    @wraps(forward)
+    def forward_metadata(self, forward_batch):
+        refresh(self, forward_batch.batch_size, forward_batch.req_pool_indices)
+        return forward(self, forward_batch)
+
+    @wraps(capture)
+    def capture_metadata(self, bs, req_pool_indices, *args, **kwargs):
+        refresh(self, bs, req_pool_indices)
+        return capture(self, bs, req_pool_indices, *args, **kwargs)
+
+    @wraps(replay)
+    def replay_metadata(self, bs, req_pool_indices, forward_mode, spec_info,
+                        seq_lens_cpu, num_padding=None, *args, **kwargs):
+        if gdn_commit.enabled():
+            if num_padding is None:
+                num_padding = 0 if seq_lens_cpu is None else int(torch.count_nonzero(
+                    seq_lens_cpu == self._graph_seq_len_fill_value
+                ))
+            refresh(self, bs, req_pool_indices, num_padding)
+        return replay(self, bs, req_pool_indices, forward_mode, spec_info,
+                      seq_lens_cpu, num_padding, *args, **kwargs)
+
+    @wraps(commit)
+    def update(self, *args, **kwargs):
+        pool = self.linear_attn_backend.state_pool
+        if getattr(pool, "gdn_ssm_replay", False) or (
+            gdn_commit.enabled() and not pool.replayssm_is_kda
+            and getattr(pool, "replayssm_cache_base", None) is None
+        ):
+            return hcu_commit(self, *args, **kwargs)
+        return commit(self, *args, **kwargs)
+
+    base._forward_metadata = forward_metadata
+    base._capture_metadata = capture_metadata
+    base._replay_metadata = replay_metadata
+    hybrid.update_mamba_state_after_mtp_verify = update
+
+
 def register_hooks():
     global _REGISTERED
     if not is_hcu():
         return
+    routed = hasattr(H.MambaAttnBackendBase, "state_layer_cache")
+    if routed:
+        from hcu_sglang.layers.attention.linear import kda_deferred
+
+        kda_deferred.register_hooks()
     if _REGISTERED:
         from hcu_sglang import speculative_kda
         speculative_kda.register_hooks()
@@ -2173,28 +2348,30 @@ def register_hooks():
     K._hcu_causal_conv1d_update = _hcu_causal_conv1d_update
     K._run_causal_conv1d_fn = _run_causal_conv1d_fn
     K._run_causal_conv1d_update = _run_causal_conv1d_update
-    # The bound forward_decode body references the gfx950 fused-decode module.
-    # sglang v0.5.22 imported it at module top; v0.5.23+/v1.0.0 moved to per-layer
-    # `_k3_hip_fused_decode_ops` injection and dropped that global, so _bind would
-    # report it missing. Import the submodule (still public API, kimi_k3.py does
-    # the same) so the v0.5.22-shaped body binds on every version.
-    if "kda_fused_decode_aiter_hip" not in vars(K):
-        from sglang.kernels.ops.attention import kda_fused_decode_aiter_hip
-
-        K.kda_fused_decode_aiter_hip = kda_fused_decode_aiter_hip
     # The upstream module resolves this global at call time and expects the
     # platform to override it; our wrapper falls back to the original.
     K.causal_conv1d_update = _run_causal_conv1d_update
     for name, decorators in [('__init__', [])]:
         setattr(K.KDAKernelDispatcher, name, _bind(vars(_DispatcherMethods)[name], K, K.KDAKernelDispatcher, name, decorators))
-    for name, decorators in [('__init__', []), ('init_forward_metadata', []), ('forward_decode', []), ('forward_extend', []), ('_hcu_forward_decode', []), ('_hcu_forward_extend', [])]:
+    for name, decorators in [('__init__', []), ('init_forward_metadata', []), ('init_cuda_graph_state', []), ('_precompile_tilelang_verify', []), ('supports_prefill_graph_extend', []), ('forward_decode', []), ('forward_extend', []), ('_hcu_forward_decode', []), ('_hcu_forward_extend', [])]:
+        if not routed and name in ("init_cuda_graph_state", "_precompile_tilelang_verify"):
+            continue
         setattr(K.KDAAttnBackend, name, _bind(vars(_KdaMethods)[name], K, K.KDAAttnBackend, name, decorators))
-    for name, decorators in [('__init__', []), ('_forward_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('_replay_metadata', [])]:
-        setattr(H.MambaAttnBackendBase, name, _bind(vars(_BaseMethods)[name], H, H.MambaAttnBackendBase, name, decorators))
-    for name, decorators in [('get_indexer_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('forward', []), ('update_mamba_state_after_mtp_verify', []), ('commit_handoff', [])]:
-        setattr(H.HybridLinearAttnBackend, name, _bind(vars(_HybridMethods)[name], H, H.HybridLinearAttnBackend, name, decorators))
-    for name, decorators in [('prepare_mixed', ['classmethod'])]:
-        setattr(MD.Mamba2Metadata, name, _bind(vars(_MetadataMethods)[name], MD, MD.Mamba2Metadata, name, decorators))
+    if routed and use_qwen4_kv_storage():
+        H.MambaAttnBackendBase.__init__ = _bind(
+            _BaseMethods.__init__, H, H.MambaAttnBackendBase, "__init__", []
+        )
+        _install_state_slot_hooks(H.MambaAttnBackendBase, H.HybridLinearAttnBackend)
+        H.HybridLinearAttnBackend.commit_handoff = _bind(
+            _HybridMethods.commit_handoff, H, H.HybridLinearAttnBackend, "commit_handoff", []
+        )
+    else:
+        for name, decorators in [('__init__', []), ('_forward_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('_replay_metadata', [])]:
+            setattr(H.MambaAttnBackendBase, name, _bind(vars(_BaseMethods)[name], H, H.MambaAttnBackendBase, name, decorators))
+        # get_indexer_metadata and init_forward_metadata_capture_cpu_graph are not bound: the host carries the
+        # same methods, and so does Mamba2Metadata.prepare_mixed. forward is bound for #301's tuple line alone.
+        for name, decorators in [('forward', []), ('update_mamba_state_after_mtp_verify', []), ('commit_handoff', [])]:
+            setattr(H.HybridLinearAttnBackend, name, _bind(vars(_HybridMethods)[name], H, H.HybridLinearAttnBackend, name, decorators))
     from hcu_sglang import speculative_kda
     speculative_kda.register_hooks()
     _REGISTERED = True

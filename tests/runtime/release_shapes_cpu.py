@@ -189,6 +189,73 @@ class TestReleaseDispatch(unittest.TestCase):
 
 
 class TestPdHandlers(unittest.TestCase):
+    def test_short_layer_split_prefill_avoids_empty_cache_store(self):
+        from unittest.mock import Mock
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend import backend
+
+        layer = types.SimpleNamespace(compressor=types.SimpleNamespace(use_fused_compress=True))
+        mode = types.SimpleNamespace(
+            is_decode=lambda: False, is_target_verify=lambda: False,
+            is_extend=lambda: True, is_extend_without_speculative=lambda: True,
+        )
+        batch = types.SimpleNamespace(
+            forward_mode=mode, extend_start_loc=torch.tensor([0]), extend_seq_lens=torch.tensor([8])
+        )
+        for split in (True, False):
+            owner = types.SimpleNamespace(
+                token_to_kv_pool=object(), _low_ratio_compress_fused=Mock(), _low_ratio_compress_torch=Mock()
+            )
+            with patch.object(backend, "is_cp_cache_layer_split_deepseek_v4_pool", return_value=split):
+                backend.DeepseekV4AttnBackend._low_ratio_compress(
+                    owner, layer, torch.empty(8, 512), None, None, batch
+                )
+            self.assertEqual(owner._low_ratio_compress_torch.call_count, int(split))
+            self.assertEqual(owner._low_ratio_compress_fused.call_count, int(not split))
+
+    def test_v41_storage_pairs_replicated_indexer_and_sharded_kv(self):
+        from hcu_sglang import disaggregation as transfer
+        from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
+        from hcu_sglang.utils.detection import sglang_has_kv_storage
+        from sglang.srt.disaggregation.base.conn import StateType
+
+        if not sglang_has_kv_storage():
+            self.skipTest("requires KVStorage")
+        from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
+
+        def make_args(owned):
+            pool = object.__new__(DeepSeekV4TokenToKVPool)
+            self.assertIsNone(pool.request_window_memory)
+            pool.compression_ratios = [1, 2]
+            pool._unified_kv = False
+            pool.requires_descriptor_matched_transfer = len(owned) == 1
+            layout = [("c2_kv", i) for i in owned] + [("c2_indexer", 0), ("c2_indexer", 1)]
+            pool.get_kv_transfer_layout = lambda: layout
+            pool.get_state_transfer_layout = lambda: [("swa", i) for i in owned]
+            storage = types.SimpleNamespace(owner="kv", view=lambda _: pool)
+            args = types.SimpleNamespace(
+                kv_data_ptrs=list(range(len(layout))), kv_item_lens=[128] * len(layout),
+                state_types=[StateType.SWA, StateType.REQUEST_ROW],
+                state_data_ptrs=[owned, [10]], state_layer_ids=[[], []],
+            )
+            transfer.after_storage_setup(None, args, storage)
+            return args
+
+        p, d = make_args([1]), make_args([0, 1])
+        self.assertEqual(
+            build_transfer_entry_pairs(p.kv_layer_ids, d.kv_layer_ids, 3, 4),
+            [(0, 1), (1, 2), (2, 3)],
+        )
+        self.assertEqual(p.state_layer_ids, [[1], [0]])
+        self.assertEqual(d.state_layer_ids, [[0, 1], [0]])
+        manager = types.SimpleNamespace(kv_args=p)
+        self.assertEqual(
+            transfer.around_cp_filter(None, manager, [7, 8], slice(1, 3)),
+            ([7, 8], slice(1, 3)),
+        )
+        self.assertFalse(transfer.around_skip_replicated_state(None, manager))
+        manager.kv_args = d
+        self.assertTrue(transfer.around_skip_replicated_state(lambda _: True, manager))
+
     def test_alloc_for_decode_prealloc(self):
         allocator = types.SimpleNamespace(page_size=1, alloc=lambda n: f"alloc{n}")
         base = dict(
@@ -201,9 +268,13 @@ class TestPdHandlers(unittest.TestCase):
             pd_decode.alloc_for_decode_prealloc(allocator, swa_tail_len=0, **base), "alloc4")
         self.assertEqual(base["req"].kv.kv_allocated_len, 4)
         # sglang v1.0.0: a storage first, then the window tails.
-        with self.assertRaisesRegex(RuntimeError, "v0.5.22/v0.5.23"):
-            pd_decode.alloc_for_decode_prealloc(
-                "storage", allocator, window_tails={}, tree_cache=None, **base)
+        with patch.object(pd_decode._NATIVE, "alloc_for_decode_prealloc") as allocate:
+            out = pd_decode.alloc_for_decode_prealloc(
+                "storage", allocator, window_tails={"swa": 2}, tree_cache="tree", **base)
+            self.assertIs(out, allocate.return_value)
+            allocate.assert_called_once_with(
+                "storage", allocator, window_tails={"swa": 2}, tree_cache="tree",
+                req_to_token_pool=None, **base)
 
     def test_layer_ids_and_state_registration(self):
         pool = types.SimpleNamespace(
@@ -213,10 +284,12 @@ class TestPdHandlers(unittest.TestCase):
                 token_to_kv_pool=pool, draft_token_to_kv_pool=None,
                 num_draft_entries=0, num_hidden_layers=2),
             [0, 1])
-        with self.assertRaisesRegex(RuntimeError, "v0.5.22/v0.5.23"):
-            pd_utils.build_kv_layer_ids(
+        with patch.object(pd_utils._NATIVE, "build_kv_layer_ids", return_value=[1]) as build:
+            out = pd_utils.build_kv_layer_ids(
                 token_to_kv_pool=pool, draft_token_to_kv_pool=None,
-                num_draft_entries=0, num_hidden_layers=2, storage=object())
+                num_draft_entries=0, num_hidden_layers=2, storage="storage")
+            self.assertEqual(out, [1])
+            self.assertEqual(build.call_args.kwargs["storage"], "storage")
 
         kv_args = types.SimpleNamespace(**{name: [] for name in (
             "state_types", "state_data_ptrs", "state_data_lens", "state_item_lens",
@@ -225,22 +298,31 @@ class TestPdHandlers(unittest.TestCase):
         pd_utils.append_state_component(kv_args, "k", [1], [2], [3], data_format="nhwc")
         self.assertEqual(kv_args.state_types, ["k"])
         self.assertEqual(kv_args.state_data_formats, ["nhwc"])
-        with self.assertRaisesRegex(RuntimeError, "v0.5.22/v0.5.23"):
+        with patch.object(pd_utils._NATIVE, "append_state_component") as append:
             pd_utils.append_state_component(
                 kv_args, "k", [1], [2], [3], sub_pool="kv", wire_key="x")
-        with self.assertRaisesRegex(RuntimeError, "v0.5.22/v0.5.23"):
-            # a positional sub_pool must not be read as the data format
+            self.assertEqual(append.call_args.kwargs, {"sub_pool": "kv", "wire_key": "x"})
             pd_utils.append_state_component(kv_args, "k", [1], [2], [3], None, None, None, None, "kv")
+            self.assertEqual(append.call_args.kwargs, {"sub_pool": "kv", "wire_key": None})
 
-    def test_pd_is_refused_on_the_kv_storage_release(self):
-        from hcu_sglang.disagg.glm53_decode_radix import _refuse_pd_on_kv_storage_release
+    def test_v41_mooncake_uses_native_pd_resolution(self):
+        from unittest.mock import Mock
+        from hcu_sglang.disagg import glm53_decode_radix as pd
+        from sglang.srt.arg_groups import model_override_base, overrides
 
-        _refuse_pd_on_kv_storage_release(types.SimpleNamespace(disaggregation_mode="null"))
-        with patch("hcu_sglang.disagg.glm53_decode_radix.sglang_has_kv_storage", lambda: False):
-            _refuse_pd_on_kv_storage_release(types.SimpleNamespace(disaggregation_mode="decode"))
-        with patch("hcu_sglang.disagg.glm53_decode_radix.sglang_has_kv_storage", lambda: True):
-            with self.assertRaisesRegex(ValueError, "v0.5.22/v0.5.23"):
-                _refuse_pd_on_kv_storage_release(types.SimpleNamespace(disaggregation_mode="prefill"))
+        view = types.SimpleNamespace(disaggregation_mode="decode", disaggregation_transfer_backend="mooncake")
+        model = types.SimpleNamespace(hf_config=types.SimpleNamespace(model_type="deepseek_v41"))
+        with device(pd, True), patch.object(pd, "sglang_has_kv_storage", return_value=True), \
+                patch.object(overrides, "resolving_view", return_value=view), \
+                patch.object(model_override_base, "model_config_of", return_value=model):
+            for view.disaggregation_mode in ("prefill", "decode"):
+                self.assertIs(pd.resolve_pd_disaggregation(view, lambda value: value), view)
+            for model.hf_config.model_type in ("glm_moe_dsa", "glm5_next", "other"):
+                for view.disaggregation_mode in ("prefill", "decode"):
+                    with self.subTest(model=model.hf_config.model_type, mode=view.disaggregation_mode):
+                        previous = Mock()
+                        self.assertIs(pd.resolve_pd_disaggregation(view, previous), previous.return_value)
+                        previous.assert_called_once_with(view)
 
 
 class TestHostPoolFactories(unittest.TestCase):
@@ -306,6 +388,70 @@ class TestWindowLayout(unittest.TestCase):
 
 
 class TestKeywordPassthrough(unittest.TestCase):
+    def test_forward_batch_init_follows_iteration_ids(self):
+        from hcu_sglang import forward_batch
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend import forward_batch as backend
+
+        class Legacy:
+            @classmethod
+            def init_new(cls, batch):
+                pass
+
+        class Current:
+            @classmethod
+            def init_new(cls, batch, *, iteration_ids=None):
+                pass
+
+        # 2026-12-18, merge of #305: a host with KVStorage no longer keeps its own init_new.
+        # The plugin binds the copy #305 rebuilt on this release's text; it takes
+        # iteration_ids itself. The KVStorage / signature gate this test pinned
+        # before went with it: the branch owner chose #305's rule over #312's.
+        from inspect import signature
+
+        for base in (Current, Legacy):
+            record = type("ForwardBatch", (base,), {})
+            with self.subTest(base=base), device(forward_batch, True), patch.object(
+                backend, "ForwardBatch", record
+            ):
+                forward_batch.register_hooks()
+                self.assertIn("init_new", vars(record))
+                self.assertIn("iteration_ids", signature(record.init_new).parameters)
+                self.assertIn("init_mlp_sync_metadata", vars(record))
+
+    def test_kv_storage_keeps_native_prefix_params(self):
+        from hcu_sglang.mem_cache import cache_retention, prefix_protocol
+        from sglang.srt.plugins.hook_registry import HookRegistry
+
+        if not cache_retention.sglang_has_kv_storage():
+            self.skipTest("requires KVStorage")
+        with device(cache_retention, True), patch.object(
+            prefix_protocol, "register_hooks"
+        ) as legacy, patch.object(HookRegistry, "register"):
+            cache_retention.register_hooks()
+        legacy.assert_not_called()
+        self.assertTrue(MatchPrefixParams(key=None, defer_cow_slot=True).defer_cow_slot)
+
+    def test_swa_slot_drives_window_on_new_release(self):
+        from hcu_sglang.mem_cache.cache_retention import around_swa_init
+
+        slot = types.SimpleNamespace(window=512)
+        params = types.SimpleNamespace(sliding_window_size=128)
+        got = around_swa_init(lambda *args: args, "component", "cache", params, slot)
+        self.assertEqual(got, ("component", "cache", params, slot))
+
+    def test_packed_engram_hash_preserves_extend_bs(self):
+        seen = []
+        starts = torch.tensor([0, 2], dtype=torch.int32)
+        result = engram_hash.around_hash_ids(
+            lambda *args, **kw: seen.append(kw) or "upstream", None, None,
+            mode=engram_hash.MODE_EXTEND, history=None, token_map=None,
+            multipliers=None, primes=None, offsets=None, pad_id=0,
+            starts=starts, extend_bs=2,
+        )
+        self.assertEqual(result, "upstream")
+        self.assertEqual(seen[0]["extend_bs"], 2)
+        self.assertIs(seen[0]["starts"], starts)
+
     def test_gate_passes_the_image_rows_through(self):
         from sglang.srt.layers import engram
 

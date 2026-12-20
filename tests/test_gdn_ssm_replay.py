@@ -82,6 +82,17 @@ class GdnSsmReplayTest(unittest.TestCase):
         replay.validate_config(config())
         replay.validate_config(config(speculative_algorithm="EAGLE"))
 
+    def test_dp_attention_is_read_under_the_name_the_host_has(self):
+        # SGLang 1.0 has no enable_dp_attention: attention DP is --attn-dp-size there. With the flag absent, every
+        # --enable-gdn-ssm-replay launch stopped with AttributeError in validate_resolution (1.0.0 image, 2026-12-17).
+        modern = {name: value for name, value in vars(config()).items() if name != "enable_dp_attention"}
+        replay.validate_config(SimpleNamespace(**modern, attn_dp_size=1))
+        for overrides in ({"attn_dp_size": 2}, {"attn_dp_size": 2, "enable_dp_attention": False}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, "no DP attention"):
+                replay.validate_config(SimpleNamespace(**(modern | overrides)))
+        with self.assertRaisesRegex(ValueError, "no DP attention"):
+            replay.validate_config(config(enable_dp_attention=True))
+
     def test_radix_policy_is_validated_without_rewriting(self):
         for overrides in (
             {"mamba_radix_cache_strategy": "extra_buffer"},
@@ -326,16 +337,15 @@ class GdnSsmReplayTest(unittest.TestCase):
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
 
         launches = Mock()
-        pool = SimpleNamespace(gdn_ssm_replay=True)
-        req_pool = SimpleNamespace(mamba_pool=pool, get_speculative_mamba2_params_all_layers=Mock())
-        physical_track_slots = object()
-        indices = [12, 34, 56]
-        linear = SimpleNamespace(
-            req_to_token_pool=req_pool,
-            forward_metadata=SimpleNamespace(mamba_cache_indices=indices),
-            _translate_mamba_indices=Mock(return_value=physical_track_slots),
+        pool = SimpleNamespace(gdn_ssm_replay=True, get_speculative_mamba2_params_all_layers=Mock())
+        physical_track_slots = [7, 8]
+        state_rows = [12, 34, 56]
+        slots = SimpleNamespace(working=state_rows, track=physical_track_slots)
+        wrapper = SimpleNamespace(
+            linear_attn_backend=SimpleNamespace(state_pool=pool),
+            forward_state_slots=Mock(return_value=slots),
+            _update_ple_state_after_mtp_verify=launches.ple,
         )
-        wrapper = SimpleNamespace(linear_attn_backend=linear, _update_ple_state_after_mtp_verify=launches.ple)
         last = SimpleNamespace(shape=(2,))
         virtual_track_slots, track_steps = object(), object()
         modules = {
@@ -344,10 +354,10 @@ class GdnSsmReplayTest(unittest.TestCase):
         }
         with patch.dict("sys.modules", modules):
             namespace[method.name](wrapper, last, virtual_track_slots, track_steps, model=None)
-        linear._translate_mamba_indices.assert_called_once_with(virtual_track_slots)
+        wrapper.forward_state_slots.assert_called_once_with(2, virtual_track_slots)
         self.assertEqual(launches.mock_calls, [
-            call.replay(pool, indices[:2], last, physical_track_slots, track_steps, disable_radix_cache=False),
-            call.ple(indices[:2], last, physical_track_slots, track_steps, None),
+            call.replay(pool, state_rows[:2], last, physical_track_slots, track_steps, disable_radix_cache=False),
+            call.ple(state_rows[:2], last, physical_track_slots, track_steps, None),
         ])
 
     def test_budget_charges_live_and_verify_padding_slots(self):

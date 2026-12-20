@@ -55,6 +55,9 @@ def apply_qwen36_serve_defaults() -> None:
 
 
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
+    "SGLANG_KDA_USE_TILELANG_VERIFY": (EnvBool, False),
+    "SGLANG_KDA_REPLAYSSM_DEFER_COMMIT": (EnvBool, False),
+    "SGLANG_HCU_KPOOL_EAGER_HEAD_GATE": (EnvBool, False),
     "SGLANG_OPT_HY4_IHC_TILELANG": (EnvBool, False),
     "SGLANG_HY4_LINEAR_GATE_CP_SHARD": (EnvBool, False),
     "SGLANG_ENABLE_HCU_CONCAT_MLA_ABSORB_Q": (EnvBool, False),
@@ -84,6 +87,12 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_QSA_PREFILL_LOGITS_MIB": (EnvInt, 0),
     "SGLANG_HCU_QSA_PREFILL_KEY_SPAN": (EnvInt, 0),
     "SGLANG_HCU_QSA_PREFILL_TP_ROWS": (EnvInt, 0),
+    "SGLANG_HCU_QWEN4_W4A8": (EnvBool, False),
+    "SGLANG_HCU_QWEN4_KV_STORAGE": (EnvBool, False),
+    "SGLANG_HCU_QWEN4_PD": (EnvBool, False),
+    "SGLANG_HCU_PD_BALANCE": (EnvBool, False),
+    "SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT": (EnvInt, 0),
+    "SGLANG_HCU_QSA_DETERMINISTIC": (EnvBool, False),
     "SGLANG_HCU_PD_PREFILL_DRAIN_MODE": (EnvStr, "off"),
     "SGLANG_HCU_PREFILL_MIXED_TIMEOUT": (EnvBool, False),
     "SGLANG_HCU_DEEPEP_DECODE_RAILS": (EnvStr, ""),
@@ -215,6 +224,10 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_PREFILL_PAGED_SPARSE": (EnvBool, True),
     "SGLANG_HCU_PREFILL_SPARSE_FUSION": (EnvBool, True),
     "SGLANG_DSV41_PREFILL_TOPK_KV_WORKSPACE": (EnvBool, True),
+    "SGLANG_DSV41_FUSED_WO_A": (EnvBool, True),
+    "SGLANG_DSV41_TORCH_PREFILL_INDEXER": (EnvBool, False),
+    "SGLANG_OPT_USE_AITER_INDEXER": (EnvBool, False),
+    "SGLANG_DSPARK_FAST_KERNEL": (EnvBool, True),
     "SGLANG_DSV41_WO_A_QUANT_BEFORE_TRANSPOSE": (EnvBool, True),
     "SGLANG_DSV41_CHANNELWISE_FP8_RUNTIME": (EnvStr, "auto"),
     "SGLANG_DSV41_SKIP_MID_CHUNK_DECODER": (EnvBool, True),
@@ -297,6 +310,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_USE_OPT_CAT": (EnvBool, False),
     "SGLANG_HCU_AUTO_NUMA_BIND": (EnvBool, False),
     "SGLANG_HCU_USE_LIGHTOP_ROPE": (EnvBool, False),
+    "SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH": (EnvBool, False),
+    "SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION": (EnvBool, False),
 }
 
 _HCU_DEFAULT_OVERRIDES: dict[str, tuple[type, Any]] = {

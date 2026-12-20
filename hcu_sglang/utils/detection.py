@@ -14,15 +14,22 @@ _SUPPORTED_ARCHS = ("gfx936", "gfx938", "gfx928", "gfx92a")
 _FP8_ARCHS = ("gfx938",)
 
 
+# The adapter package, either of its two layouts of hcu_env, or the module itself: an adapter without the
+# function falls back to the device properties below; anything else is a broken module and surfaces.
+_HCU_ENV_MISSING = frozenset(
+    {"hcu_adapter", "hcu_adapter.infra", "hcu_adapter.infra.hcu_env", "hcu_adapter.hcu_env"}
+)
+
+
 def _detection_arch(*, require_arch=False):
     if not getattr(torch.cuda, "is_initialized", lambda: True)():
         try:
-            from hcu_adapter.hcu_env import arch_name
+            from hcu_sglang.utils.adapter_modules import adapter_module
+
+            return adapter_module("hcu_adapter.infra.hcu_env", "hcu_adapter.hcu_env").arch_name()
         except ModuleNotFoundError as exc:
-            if exc.name not in {"hcu_adapter", "hcu_adapter.hcu_env"}:
+            if (exc.name or "") not in _HCU_ENV_MISSING:
                 raise
-        else:
-            return arch_name()
     properties = torch.cuda.get_device_properties(0)
     return properties.gcnArchName if require_arch else getattr(properties, "gcnArchName", "")
 
@@ -118,3 +125,14 @@ def sglang_has_kv_storage() -> bool:
     from importlib.util import find_spec
 
     return find_spec("sglang.srt.mem_cache.static_kv_storage") is not None
+
+
+def use_qwen4_kv_storage():
+    from sglang.srt.environ import envs
+
+    w4a8 = getattr(envs, "SGLANG_HCU_QWEN4_W4A8", None)
+    storage = getattr(envs, "SGLANG_HCU_QWEN4_KV_STORAGE", None)
+    return (
+        (w4a8 is not None and w4a8.get())
+        or (storage is not None and storage.get())
+    ) and sglang_has_kv_storage()

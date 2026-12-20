@@ -33,6 +33,7 @@ import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_f
 # their homes exist on every supported release.
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
 
 # sglang v0.5.23 stopped re-exporting the kv-b LoRA corrections from forward_mla
 # (upstream now calls the home module) and gave the DSA paged dequant kernel its
@@ -114,6 +115,10 @@ def __init__(
     self._hcu_glm_gemm = C._is_hcu and model_matches(config) and N0.envs.SGLANG_GLM_HCU_GEMM.get()
     attn_tp_size = N0.get_parallel().attn_tp_size
     self.use_dsa = N0.is_deepseek_dsa(config)
+    self.defer_cp_decode_attn_tp = (
+        self.use_dsa and q_lora_rank is not None and not reduce_results
+        and N0.can_defer_cp_decode_attn_tp()
+    )
     self.dcp_size = (
         1
         if (is_nextn and self.use_dsa and not C._is_hcu)
@@ -185,9 +190,9 @@ def __init__(
             indexer_cls = (
                 N0.IndexerKPool if N0.get_dsa_index_kpool(config) > 1 else Indexer
             )
-            from hcu_sglang.models.deepseek.deepseek_common.model_types import is_glm5_next_hcu
+            from hcu_sglang.glm5_next_policy import use_glm5_native_dsa
 
-            if is_glm5_next_hcu(config):
+            if use_glm5_native_dsa(config):
                 from hcu_sglang.layers.attention.glm5_next.indexer import (
                     Indexer as GlmIndexer,
                 )
@@ -241,6 +246,8 @@ def __init__(
         prefix=N0.add_prefix("o_proj", prefix),
         parallel_group="attn_tp",
     )
+    if self.q_lora_rank is not None:
+        N0.configure_cp_decode_attn_tp(self.o_proj, defer_all_reduce=self.defer_cp_decode_attn_tp)
     self.kv_a_layernorm = N0.RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
     from hcu_sglang.layers.fused_rms_quant import (
         is_lightop_sglang_mla_qkv_a_rms_quant_available,
@@ -428,6 +435,7 @@ def forward_absorb_prepare(
 
     fuse_bmm_attention = (
         self.q_lora_rank is not None
+        and hasattr(self, "_eager_bmm_attention")
         and self._can_fuse_bmm_into_attention(forward_batch)
     )
     # --dcp-replicate-q-proj: project full-head Q locally from pre-gathered
@@ -1380,7 +1388,28 @@ def forward_normal_chunked_kv_prepare(
     )
 
 
-def forward_normal_chunked_kv_core(
+@eager_on_graph(True)
+def _bcg_chunked_mha(self, q, k, v, gate, output):
+    from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+
+    batch = get_forward_batch()
+    n = batch.global_num_token_non_padded_cpu
+    if n:
+        output[:n].copy_(_chunked_mha_core(
+            self, q[:n], k[:n], v[:n], batch, None if gate is None else gate[:n]
+        ))
+    output[n:].zero_()
+
+
+def forward_normal_chunked_kv_core(self, q, k, v, forward_batch, gate=None):
+    if is_in_breakable_cuda_graph() and self.current_attention_backend == "hcu_mla":
+        output = q.new_empty((q.shape[0], self.hidden_size))
+        _bcg_chunked_mha(self, q, k, v, gate, output)
+        return output
+    return _chunked_mha_core(self, q, k, v, forward_batch, gate)
+
+
+def _chunked_mha_core(
     self: N0.DeepseekV2AttentionMLA,
     q: N2.torch.Tensor,
     k: N2.torch.Tensor,

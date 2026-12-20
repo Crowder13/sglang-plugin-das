@@ -134,7 +134,7 @@ def install_quantization_method(requested: str | None = None) -> bool:
             if existing is not None and existing is not config
         ]
         if foreign:
-            if on_our_names:
+            if on_our_names and not (requested == SLIMQUANT_MARLIN_NAME and name == SLIMQUANT_NAME):
                 raise RuntimeError(
                     f"Quantization {name!r} is already registered by {foreign[0]!r}; "
                     "disable the other provider. With hcu-adapter, set "
@@ -187,12 +187,67 @@ def around_verify_quantization(original: Callable[..., Any], model_config):
         module.is_hip = original_is_hip
 
 
+def around_get_quant_method(
+    original: Callable[..., Any], config, layer, *args, **kwargs
+):
+    """A layer the INT8 config ignores gets the unquantized method its kind can use.
+
+    SGLang's W8A8Int8Config answers UnquantizedLinearMethod for every ignored layer,
+    whatever the layer is (the other configs ask the layer's kind first). On 1.0.0 an
+    embedding then refuses it ("The class UnquantizedLinearMethod must implement the
+    'embedding' method"; model CI run 50323516945: MiMo-V2-Flash-Channel-INT8 with
+    --quantization w8a8_int8), and an attention layer, which asks for its KV scales, calls
+    create_weights(layer) on it and dies (seen on a card, with the CI's own command). A
+    linear layer keeps the config's answer; an embedding gets UnquantizedEmbeddingMethod,
+    as the host gives it when the config has nothing; anything else gets None.
+    """
+    method = original(config, layer, *args, **kwargs)
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.quantization.unquant import (
+        UnquantizedEmbeddingMethod,
+        UnquantizedLinearMethod,
+    )
+    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+    if type(method) is not UnquantizedLinearMethod or isinstance(layer, LinearBase):
+        return method
+    if isinstance(layer, VocabParallelEmbedding):
+        return UnquantizedEmbeddingMethod()
+    return None
+
+
+def _select_glm5next_weights(weights, model):
+    model_types = {(cls.__module__, cls.__name__) for cls in type(model).__mro__}
+    if model_types.intersection({
+        ("sglang.srt.models.glm5_next_nextn", "Glm5NextForConditionalGenerationNextN"),
+        ("hcu_sglang.models.glm5_next.nextn", "Glm5NextForConditionalGenerationNextN"),
+    }):
+        config = getattr(model.config, "text_config", None) or model.config
+        layer_id = config.num_hidden_layers
+        prefixes = (
+            f"model.layers.{layer_id}.",
+            f"language_model.model.layers.{layer_id}.",
+            f"language_model.layers.{layer_id}.",
+            f"model.language_model.layers.{layer_id}.",
+        )
+        return ((name, tensor) for name, tensor in weights if name.startswith(prefixes))
+    if model_types.intersection({
+        ("sglang.srt.models.glm5_next", "Glm5NextForConditionalGeneration"),
+        ("hcu_sglang.models.glm5_next.model", "Glm5NextForConditionalGeneration"),
+    }):
+        if getattr(model, "encoder_only", getattr(getattr(model, "config", None), "encoder_only", False)):
+            return ((name, tensor) for name, tensor in weights if "visual" in name)
+        if getattr(model, "language_only", getattr(getattr(model, "config", None), "language_only", False)):
+            return ((name, tensor) for name, tensor in weights if "visual" not in name)
+    return weights
+
+
 def around_get_all_weights(original, loader, model_config, model):
     weights = original(loader, model_config, model)
     quant_config = getattr(model, "quant_config", None)
     converter = getattr(quant_config, "convert_weights", None)
     if type(quant_config).__module__.startswith("hcu_sglang.layers.quantization.") and callable(converter):
-        return converter(weights)
+        return converter(_select_glm5next_weights(weights, model))
     return weights
 
 
@@ -212,5 +267,10 @@ def register_hooks() -> None:
     HookRegistry.register(
         "sglang.srt.model_loader.loader.DefaultModelLoader._get_all_weights",
         around_get_all_weights,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.layers.quantization.w8a8_int8.W8A8Int8Config.get_quant_method",
+        around_get_quant_method,
         HookType.AROUND,
     )
