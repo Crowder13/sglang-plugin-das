@@ -142,4 +142,4 @@ jobs:
         with:
           files: reports/*.xml
           comment_title: PR 测试结果
-          check_name: 单元测试结果
+          check_name: ${{ github.event.action == 'labeled' && '全量单元测试结果' || '单元测试结果' }}
