@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import json
+import importlib.util
 import unittest
 from pathlib import Path
 
@@ -57,12 +57,15 @@ class PrUnitTestsWorkflowTests(unittest.TestCase):
             "refs/pull/${{ github.event.pull_request.number }}/head",
         )
         self.assertEqual(checkouts[0]["with"]["persist-credentials"], "false")
-        commands = [
-            step["run"] for step in steps
-            if "python ci/run_hosted_unit_tests.py" in step.get("run", "")
+        runs = [
+            (step.get("env", {}), step["run"]) for step in steps
+            if "python -m xmlrunner hosted_unit_tests" in step.get("run", "")
         ]
-        self.assertEqual(len(commands), 1)
-        self.assertIn("--output-file reports/junit.xml", commands[0])
+        self.assertEqual(len(runs), 1)
+        env, command = runs[0]
+        self.assertEqual(env["PYTHONPATH"], "${{ github.workspace }}/tests")
+        self.assertIn("mkdir -p reports", command)
+        self.assertIn("--output-file reports/junit.xml", command)
 
         uploads = [step for step in steps if step.get("uses") == "actions/upload-artifact@v4"]
         self.assertEqual(len(uploads), 1)
@@ -94,10 +97,14 @@ class PrUnitTestsWorkflowTests(unittest.TestCase):
         self.assertEqual(publish["comment_title"], "PR 测试结果")
         self.assertEqual(publish["check_name"], "单元测试结果")
 
-    def test_hosted_manifest_only_lists_existing_offline_test_modules(self):
-        manifest = ROOT / "ci/hosted_unit_tests.json"
-        modules = json.loads(manifest.read_text(encoding="utf-8"))
-        self.assertEqual(modules, sorted(set(modules)))
+    def test_hosted_aggregator_only_lists_existing_offline_test_modules(self):
+        aggregate = ROOT / "tests/hosted_unit_tests.py"
+        self.assertFalse(aggregate.name.startswith("test_"))
+        spec = importlib.util.spec_from_file_location("hosted_unit_tests_contract", aggregate)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        modules = module.HOSTED_TEST_MODULES
+        self.assertEqual(tuple(sorted(set(modules))), tuple(modules))
         for module in modules:
             self.assertTrue(module.startswith("test_"), module)
             self.assertTrue((ROOT / "tests" / f"{module}.py").is_file(), module)

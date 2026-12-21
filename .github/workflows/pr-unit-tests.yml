@@ -38,7 +38,11 @@ jobs:
         run: python -m pip install 'unittest-xml-reporting==4.0.0' 'PyYAML==6.0.4'
 
       - name: 运行托管环境单元测试并输出 JUnit XML
-        run: python ci/run_hosted_unit_tests.py --output-file reports/junit.xml --verbose
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tests
+        run: |
+          mkdir -p reports
+          python -m xmlrunner hosted_unit_tests --output-file reports/junit.xml --verbose
 
       - name: 上传 JUnit XML
         if: always()
