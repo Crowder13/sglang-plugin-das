@@ -1,13 +1,13 @@
 name: PR Unit Tests
 
 # PR 代码只在只读的测试 job 中执行；写权限仅授予不检出 PR 代码的 report job。
-# 托管子集随 PR 更新自动运行；ci-hcu 标签额外触发自托管容器内的全量单测。
+# 测试不随 PR 更新自动运行；添加 ci-hcu 标签后同时运行托管子集与自托管全量单测。
 on:
   pull_request_target:
     branches:
       - main
       - 'release/**'
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [labeled]
 
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
 
   unit-tests:
     name: 单元测试
-    if: github.event.action != 'labeled'
+    if: github.event.label.name == 'ci-hcu'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -76,7 +76,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-xml
+          name: junit-xml-hosted
           path: reports/junit.xml
           if-no-files-found: error
 
@@ -115,14 +115,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-xml
+          name: junit-xml-full
           path: reports/junit.xml
           if-no-files-found: error
 
-  report:
-    name: 发布测试结果
-    needs: [unit-tests, full-unit-tests]
-    if: always() && (needs.unit-tests.result != 'skipped' || needs.full-unit-tests.result != 'skipped')
+  report-hosted:
+    name: 发布托管子集结果
+    needs: unit-tests
+    if: always() && github.event.label.name == 'ci-hcu' && (needs.unit-tests.result == 'success' || needs.unit-tests.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -134,12 +134,37 @@ jobs:
       - name: 下载 JUnit XML
         uses: actions/download-artifact@v4
         with:
-          name: junit-xml
+          name: junit-xml-hosted
           path: reports
 
       - name: 发布测试结果到 PR
         uses: EnricoMi/publish-unit-test-result-action@v2
         with:
           files: reports/*.xml
-          comment_title: PR 测试结果
-          check_name: ${{ github.event.action == 'labeled' && '全量单元测试结果' || '单元测试结果' }}
+          comment_title: PR 测试结果（托管子集）
+          check_name: 单元测试结果
+
+  report-full:
+    name: 发布全量测试结果
+    needs: full-unit-tests
+    if: always() && github.event.label.name == 'ci-hcu' && (needs.full-unit-tests.result == 'success' || needs.full-unit-tests.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载 JUnit XML
+        uses: actions/download-artifact@v4
+        with:
+          name: junit-xml-full
+          path: reports
+
+      - name: 发布全量测试结果到 PR
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          comment_title: PR 测试结果（全量）
+          check_name: 全量单元测试结果
