@@ -35,14 +35,10 @@ jobs:
           python-version: '3.12'
 
       - name: 安装测试依赖
-        run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install 'unittest-xml-reporting==4.0.0' 'PyYAML==6.0.4' pytest
+        run: python -m pip install 'unittest-xml-reporting==4.0.0' 'PyYAML==6.0.4'
 
-      - name: 运行单元测试并输出 JUnit XML
-        run: |
-          mkdir -p reports
-          python -m xmlrunner discover -s tests -v --output-file reports/junit.xml
+      - name: 运行托管环境单元测试并输出 JUnit XML
+        run: python ci/run_hosted_unit_tests.py --output-file reports/junit.xml --verbose
 
       - name: 上传 JUnit XML
         if: always()

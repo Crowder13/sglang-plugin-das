@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 
@@ -58,11 +59,10 @@ class PrUnitTestsWorkflowTests(unittest.TestCase):
         self.assertEqual(checkouts[0]["with"]["persist-credentials"], "false")
         commands = [
             step["run"] for step in steps
-            if "python -m xmlrunner discover -s tests" in step.get("run", "")
+            if "python ci/run_hosted_unit_tests.py" in step.get("run", "")
         ]
         self.assertEqual(len(commands), 1)
         self.assertIn("--output-file reports/junit.xml", commands[0])
-        self.assertIn("mkdir -p reports", commands[0])
 
         uploads = [step for step in steps if step.get("uses") == "actions/upload-artifact@v4"]
         self.assertEqual(len(uploads), 1)
@@ -93,6 +93,15 @@ class PrUnitTestsWorkflowTests(unittest.TestCase):
         self.assertEqual(publish["files"], "reports/*.xml")
         self.assertEqual(publish["comment_title"], "PR 测试结果")
         self.assertEqual(publish["check_name"], "单元测试结果")
+
+    def test_hosted_manifest_only_lists_existing_offline_test_modules(self):
+        manifest = ROOT / "ci/hosted_unit_tests.json"
+        modules = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(modules, sorted(set(modules)))
+        for module in modules:
+            self.assertTrue(module.startswith("test_"), module)
+            self.assertTrue((ROOT / "tests" / f"{module}.py").is_file(), module)
+        self.assertIn("test_pr_unit_tests_workflow", modules)
 
 
 if __name__ == "__main__":
