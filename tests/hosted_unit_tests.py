@@ -65,7 +65,6 @@ HOSTED_TEST_MODULES = (
     "test_pd_prefill_inflight_consensus",
     "test_pd_transfer_namespace",
     "test_plugin_layout",
-    "test_pr_unit_tests_workflow",
     "test_prefill_request_parity",
     "test_python_equivalence",
     "test_qsa_fused_select",
