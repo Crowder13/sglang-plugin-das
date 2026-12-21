@@ -103,9 +103,5 @@ class PrUnitTestsWorkflowTests(unittest.TestCase):
             self.assertTrue((ROOT / "tests" / f"{module}.py").is_file(), module)
         self.assertIn("test_pr_unit_tests_workflow", modules)
 
-    def test_intentional_failure_for_report_rehearsal(self):
-        self.fail("intentional smoke failure")
-
-
 if __name__ == "__main__":
     unittest.main()
