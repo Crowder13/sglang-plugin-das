@@ -1,0 +1,76 @@
+name: PR Unit Tests
+
+# PR 代码只在只读的 unit-tests job 中执行；写权限仅授予不检出 PR 代码的 report job。
+on:
+  pull_request_target:
+    branches:
+      - main
+      - 'release/**'
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-unit-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: 单元测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: 拉取 PR 代码
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          persist-credentials: false
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装测试依赖
+        run: python -m pip install 'unittest-xml-reporting==4.0.0' 'PyYAML==6.0.4'
+
+      - name: 运行单元测试并输出 JUnit XML
+        run: |
+          mkdir -p reports
+          python -m xmlrunner discover -s tests -v --output-file reports/junit.xml
+
+      - name: 上传 JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-xml
+          path: reports/junit.xml
+          if-no-files-found: error
+
+  report:
+    name: 发布测试结果
+    needs: unit-tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载 JUnit XML
+        uses: actions/download-artifact@v4
+        with:
+          name: junit-xml
+          path: reports
+
+      - name: 发布测试结果到 PR
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          comment_title: PR 测试结果
+          check_name: 单元测试结果
